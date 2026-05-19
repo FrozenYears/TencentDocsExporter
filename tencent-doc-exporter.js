@@ -1,10 +1,10 @@
 // ==UserScript==
-// @name         微信文档导出 - WeChat Doc Exporter
-// @name:zh-CN   微信文档导出 - 绕过禁止复制/打印限制
+// @name         腾讯文档导出 - Tencent Docs Exporter
+// @name:zh-CN   腾讯文档导出 - 绕过禁止复制/打印限制
 // @namespace    https://github.com/openclaw
 // @version      1.3.0
-// @description  Export WeChat Docs (腾讯文档) to Markdown, bypassing copy/print restrictions.
-// @description:zh-CN 导出微信文档为 Markdown，绕过禁止复制/打印/导出的权限限制。
+// @description  Export Tencent Docs to Markdown, bypassing copy/print restrictions.
+// @description:zh-CN 导出腾讯文档为 Markdown，绕过禁止复制/打印/导出的权限限制。
 // @author       OpenClaw
 // @icon         data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📄</text></svg>
 // @match        https://doc.weixin.qq.com/doc/*
@@ -13,7 +13,7 @@
 // @grant        GM_download
 // @license      MIT
 // @charset      UTF-8
-// @homepageURL  https://github.com/openclaw/wechat-doc-exporter
+// @homepageURL  https://github.com/FrozenYears/TencentDocsExporter
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -32,9 +32,9 @@
 
   // ========== 工具函数 ==========
   function log(msg) {
-    console.log(`%c[微信文档导出]%c ${msg}`, 'color: #07c160; font-weight: bold', 'color: inherit');
+    console.log(`%c[腾讯文档导出]%c ${msg}`, 'color: #07c160; font-weight: bold', 'color: inherit');
   }
-  function warn(msg) { console.warn(`[微信文档导出] ${msg}`); }
+  function warn(msg) { console.warn(`[腾讯文档导出] ${msg}`); }
 
   function sanitizeFileName(name) {
     return (name || '未命名文档').replace(/[<>:"/\\|?*]/g, '_').trim().substring(0, 100) || '未命名文档';
@@ -558,7 +558,7 @@
     const header = [
       `# ${normalizedTitle}`,
       '',
-      `> 📄 导出自微信文档 | 作者: ${creator} | 导出时间: ${new Date().toLocaleString('zh-CN')}`,
+      `> 📄 导出自腾讯文档 | 作者: ${creator} | 导出时间: ${new Date().toLocaleString('zh-CN')}`,
       imgCount > 0 ? `> 🖼️ 包含 ${imgCount} 张图片` : '',
       '',
       '---',
@@ -729,11 +729,11 @@
   if (document.readyState === 'complete') injectButton();
   else window.addEventListener('load', injectButton);
 
-  window.exportWeChatDoc = exportDoc;
-  log('💡 控制台输入 exportWeChatDoc() 手动触发');
+  window.exportTencentDoc = exportDoc;
+  log('💡 控制台输入 exportTencentDoc() 手动触发');
 })();
 
 console.log(
-  '%c[微信文档导出]%c v1.3.0 加载完成 📄🖼️ | 含图片提取 | exportWeChatDoc()',
+  '%c[腾讯文档导出]%c v1.3.0 加载完成 📄🖼️ | 含图片提取 | exportTencentDoc()',
   'color: #07c160; font-weight: bold', 'color: inherit'
 );
