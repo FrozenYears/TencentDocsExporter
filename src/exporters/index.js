@@ -57,7 +57,7 @@ export async function runExport({ docType, format, config, onProgress }) {
       } else {
         downloadText(res.text, res.filename, res.mime);
         await maybeCopy(res.text);
-        summary = `已导出 CSV (${ir.sheets[0]?.rows?.length || 0} 行)`;
+        summary = `已导出 CSV (${res.rowCount ?? 0} 行)`;
       }
     } else if (format === 'md') {
       const md = renderSpreadsheetToMarkdown(ir, config);
@@ -71,6 +71,8 @@ export async function runExport({ docType, format, config, onProgress }) {
       downloadText(json, filename, 'application/json;charset=utf-8');
       await maybeCopy(json);
       summary = `已导出 ${ir.sheets.length} 张工作表为 JSON`;
+    } else {
+      throw new Error(`表格不支持导出为 "${format}"，可选格式：xlsx / csv / md / json`);
     }
   } else if (ir.kind === 'pdf') {
     if (format === 'pdf') {
@@ -78,15 +80,20 @@ export async function runExport({ docType, format, config, onProgress }) {
       filename = `${safeName}.pdf`;
       downloadBlob(new Blob([ir.pdfBytes], { type: 'application/pdf' }), filename);
       summary = `已提取原始 PDF (${(ir.pdfBytes.length / 1024).toFixed(1)} KB)`;
-    } else {
+    } else if (format === 'md' || format === 'txt') {
+      const hasAnyText = ir.pages.some((p) => p.text && p.text.trim().length > 0);
       const text =
         format === 'md'
-          ? `# ${ir.title}\n\n` + ir.pages.map((p) => `## 第 ${p.pageNumber} 页\n\n${p.text}`).join('\n\n') + '\n'
-          : ir.pages.map((p) => `--- 第 ${p.pageNumber} 页 ---\n${p.text}`).join('\n\n') + '\n';
+          ? `# ${ir.title}\n\n` + ir.pages.map((p) => `## 第 ${p.pageNumber} 页\n\n${p.text || '_（该页无可选文字，可能为扫描图片）_'}`).join('\n\n') + '\n'
+          : ir.pages.map((p) => `--- 第 ${p.pageNumber} 页 ---\n${p.text || '（无可选文字）'}`).join('\n\n') + '\n';
       filename = `${safeName}.${format === 'md' ? 'md' : 'txt'}`;
       downloadText(text, filename, format === 'md' ? 'text/markdown;charset=utf-8' : 'text/plain;charset=utf-8');
       await maybeCopy(text);
-      summary = `已提取 ${ir.pages.length} 页 PDF 文本`;
+      summary = hasAnyText
+        ? `已提取 ${ir.pages.length} 页 PDF 文本`
+        : `PDF 未检测到内嵌文字（可能为扫描件），建议直接导出原始 PDF`;
+    } else {
+      throw new Error(`PDF 不支持导出为 "${format}"，可选格式：pdf / md / txt`);
     }
   } else if (ir.kind === 'slide') {
     if (format === 'html') {

@@ -61,8 +61,11 @@ function watchSpaNavigation() {
         uiInstance = new ExporterUI();
         uiInstance.mount();
       } else {
+        uiInstance.setVisible(true);
         setTimeout(() => uiInstance.refreshDocType(), 800);
       }
+    } else if (uiInstance) {
+      uiInstance.setVisible(false);
     }
   };
   window.addEventListener('popstate', check);

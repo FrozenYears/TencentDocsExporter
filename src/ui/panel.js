@@ -571,6 +571,12 @@ export class ExporterUI {
     this.panelEl.appendChild(footer);
   }
 
+  setVisible(visible) {
+    if (!this.host) return;
+    if (!visible) this.closePanel();
+    this.host.style.display = visible ? '' : 'none';
+  }
+
   showToast(message, level = 'info', duration = 3500) {
     if (this.toastTimer) {
       clearTimeout(this.toastTimer);
@@ -578,7 +584,10 @@ export class ExporterUI {
     }
     const icon = level === 'success' ? ICONS.check : level === 'error' ? ICONS.error : ICONS.info;
     this.toastEl.setAttribute('data-level', level);
-    this.toastEl.innerHTML = `${icon}<span>${message}</span>`;
+    this.toastEl.innerHTML = icon;
+    const span = document.createElement('span');
+    span.textContent = String(message ?? '');
+    this.toastEl.appendChild(span);
     this.toastEl.classList.add('is-show');
 
     if (duration > 0) {

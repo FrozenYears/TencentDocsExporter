@@ -934,20 +934,27 @@
     };
   }
   async function fetchOpenDocApi(params) {
-    const qs = new URLSearchParams({
-      id: params.urlDocId || params.docId,
-      doc_chunk_flag: "1",
-      normal: "1",
-      noEscape: "1",
-      outformat: "1",
-      t: String(Date.now())
-    });
-    if (params.scode) qs.set("scode", params.scode);
-    if (params.xsrf) qs.set("xsrf", params.xsrf);
-    const resp = await fetch(`/dop-api/opendoc?${qs.toString()}`, { credentials: "include" });
-    if (!resp.ok) throw new Error(`API 请求失败: HTTP ${resp.status}`);
-    const text = await resp.text();
-    return JSON.parse(text);
+    for (const useNoEscape of [true, false]) {
+      const qs = new URLSearchParams({
+        id: params.urlDocId || params.docId,
+        doc_chunk_flag: "1",
+        normal: "1",
+        outformat: "1",
+        t: String(Date.now())
+      });
+      if (useNoEscape) qs.set("noEscape", "1");
+      if (params.scode) qs.set("scode", params.scode);
+      if (params.xsrf) qs.set("xsrf", params.xsrf);
+      const resp = await fetch(`/dop-api/opendoc?${qs.toString()}`, { credentials: "include" });
+      if (!resp.ok) throw new Error(`API 请求失败: HTTP ${resp.status}`);
+      const text = await resp.text();
+      try {
+        return JSON.parse(text);
+      } catch (e) {
+        if (!useNoEscape) throw e;
+      }
+    }
+    throw new Error("opendoc 响应无法解析为 JSON");
   }
   function collectMeloTables(win) {
     const tableMap = {};
@@ -3989,8 +3996,39 @@ ${bodyParts.join("\n")}
     }
     return s;
   }
+  function trimTextRows(rows) {
+    if (!Array.isArray(rows) || rows.length === 0) return [];
+    let minRow = Infinity;
+    let maxRow = -1;
+    let minCol = Infinity;
+    let maxCol = -1;
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      if (!Array.isArray(row)) continue;
+      for (let c = 0; c < row.length; c++) {
+        if (cellToText(row[c]).trim() !== "") {
+          if (r < minRow) minRow = r;
+          if (r > maxRow) maxRow = r;
+          if (c < minCol) minCol = c;
+          if (c > maxCol) maxCol = c;
+        }
+      }
+    }
+    if (maxRow < 0 || maxCol < 0) return [];
+    const out = [];
+    for (let r = minRow; r <= maxRow; r++) {
+      const src = rows[r] || [];
+      const line = [];
+      for (let c = minCol; c <= maxCol; c++) {
+        line.push(src[c] ?? null);
+      }
+      out.push(line);
+    }
+    return out;
+  }
   function renderSheetToCsv(sheet) {
-    const lines = (sheet.rows || []).map(
+    const rows = trimTextRows(sheet.rows || []);
+    const lines = rows.map(
       (row) => (row || []).map((cell) => escapeCsvField(cellToText(cell))).join(",")
     );
     return "\uFEFF" + lines.join("\r\n") + "\r\n";
@@ -3999,18 +4037,31 @@ ${bodyParts.join("\n")}
     const safeName = sanitizeFileName(ir.title);
     const sheets = ir.sheets || [];
     if (sheets.length <= 1) {
-      const csv = renderSheetToCsv(sheets[0] || { rows: [] });
+      const firstSheet = sheets[0] || { rows: [] };
+      const trimmedRows = trimTextRows(firstSheet.rows || []);
+      const csv = renderSheetToCsv(firstSheet);
       return {
         isZip: false,
         text: csv,
+        rowCount: trimmedRows.length,
         filename: `${safeName}.csv`,
         mime: "text/csv;charset=utf-8"
       };
     }
-    const entries = sheets.map((s, idx) => ({
-      name: `${sanitizeFileName(s.name, `Sheet${idx + 1}`)}.csv`,
-      data: renderSheetToCsv(s)
-    }));
+    const usedNames = /* @__PURE__ */ new Set();
+    const entries = sheets.map((s, idx) => {
+      const base = sanitizeFileName(s.name, `Sheet${idx + 1}`);
+      let name = base;
+      let n = 1;
+      while (usedNames.has(name.toLowerCase())) {
+        name = `${base}_${n++}`;
+      }
+      usedNames.add(name.toLowerCase());
+      return {
+        name: `${name}.csv`,
+        data: renderSheetToCsv(s)
+      };
+    });
     return {
       isZip: true,
       bytes: buildZip(entries),
@@ -4043,9 +4094,7 @@ ${bodyParts.join("\n")}
     }
     for (const sheet of ir.sheets || []) {
       parts.push(`## ${sheet.name || "工作表"}`, "");
-      const rawRows = sheet.rows || [];
-      const firstNonEmptyIdx = rawRows.findIndex((r) => Array.isArray(r) && r.some((c) => cellToText(c).trim() !== ""));
-      const rows = firstNonEmptyIdx >= 0 ? rawRows.slice(firstNonEmptyIdx) : [];
+      const rows = trimTextRows(sheet.rows || []);
       if (rows.length === 0) {
         parts.push("_（此工作表为空）_", "");
         continue;
@@ -4097,11 +4146,12 @@ ${bodyParts.join("\n")}
           });
           return { id: s.id, name: s.name, columns: headers, records };
         }
+        const trimmed = trimTextRows(rows);
         return {
           id: s.id,
           name: s.name,
           merges: s.merges || [],
-          rows: rows.map((r) => (r || []).map((c) => c && typeof c === "object" ? c.value ?? c.text ?? "" : c ?? ""))
+          rows: trimmed.map((r) => (r || []).map((c) => c && typeof c === "object" ? c.value ?? c.text ?? "" : c ?? ""))
         };
       })
     };
@@ -4316,7 +4366,7 @@ ${outlines.join("\n")}
         } else {
           downloadText(res.text, res.filename, res.mime);
           await maybeCopy(res.text);
-          summary = `已导出 CSV (${ir.sheets[0]?.rows?.length || 0} 行)`;
+          summary = `已导出 CSV (${res.rowCount ?? 0} 行)`;
         }
       } else if (format === "md") {
         const md = renderSpreadsheetToMarkdown(ir, config);
@@ -4330,6 +4380,8 @@ ${outlines.join("\n")}
         downloadText(json, filename, "application/json;charset=utf-8");
         await maybeCopy(json);
         summary = `已导出 ${ir.sheets.length} 张工作表为 JSON`;
+      } else {
+        throw new Error(`表格不支持导出为 "${format}"，可选格式：xlsx / csv / md / json`);
       }
     } else if (ir.kind === "pdf") {
       if (format === "pdf") {
@@ -4337,17 +4389,20 @@ ${outlines.join("\n")}
         filename = `${safeName}.pdf`;
         downloadBlob(new Blob([ir.pdfBytes], { type: "application/pdf" }), filename);
         summary = `已提取原始 PDF (${(ir.pdfBytes.length / 1024).toFixed(1)} KB)`;
-      } else {
+      } else if (format === "md" || format === "txt") {
+        const hasAnyText = ir.pages.some((p) => p.text && p.text.trim().length > 0);
         const text = format === "md" ? `# ${ir.title}
 
 ` + ir.pages.map((p) => `## 第 ${p.pageNumber} 页
 
-${p.text}`).join("\n\n") + "\n" : ir.pages.map((p) => `--- 第 ${p.pageNumber} 页 ---
-${p.text}`).join("\n\n") + "\n";
+${p.text || "_（该页无可选文字，可能为扫描图片）_"}`).join("\n\n") + "\n" : ir.pages.map((p) => `--- 第 ${p.pageNumber} 页 ---
+${p.text || "（无可选文字）"}`).join("\n\n") + "\n";
         filename = `${safeName}.${format === "md" ? "md" : "txt"}`;
         downloadText(text, filename, format === "md" ? "text/markdown;charset=utf-8" : "text/plain;charset=utf-8");
         await maybeCopy(text);
-        summary = `已提取 ${ir.pages.length} 页 PDF 文本`;
+        summary = hasAnyText ? `已提取 ${ir.pages.length} 页 PDF 文本` : `PDF 未检测到内嵌文字（可能为扫描件），建议直接导出原始 PDF`;
+      } else {
+        throw new Error(`PDF 不支持导出为 "${format}"，可选格式：pdf / md / txt`);
       }
     } else if (ir.kind === "slide") {
       if (format === "html") {
@@ -5488,6 +5543,11 @@ hr.tde-sep {
     `;
       this.panelEl.appendChild(footer);
     }
+    setVisible(visible) {
+      if (!this.host) return;
+      if (!visible) this.closePanel();
+      this.host.style.display = visible ? "" : "none";
+    }
     showToast(message, level = "info", duration = 3500) {
       if (this.toastTimer) {
         clearTimeout(this.toastTimer);
@@ -5495,7 +5555,10 @@ hr.tde-sep {
       }
       const icon = level === "success" ? ICONS.check : level === "error" ? ICONS.error : ICONS.info;
       this.toastEl.setAttribute("data-level", level);
-      this.toastEl.innerHTML = `${icon}<span>${message}</span>`;
+      this.toastEl.innerHTML = icon;
+      const span = document.createElement("span");
+      span.textContent = String(message ?? "");
+      this.toastEl.appendChild(span);
       this.toastEl.classList.add("is-show");
       if (duration > 0) {
         this.toastTimer = setTimeout(() => {
@@ -5575,8 +5638,11 @@ hr.tde-sep {
           uiInstance = new ExporterUI();
           uiInstance.mount();
         } else {
+          uiInstance.setVisible(true);
           setTimeout(() => uiInstance.refreshDocType(), 800);
         }
+      } else if (uiInstance) {
+        uiInstance.setVisible(false);
       }
     };
     window.addEventListener("popstate", check);

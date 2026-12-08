@@ -733,23 +733,30 @@ export function parseMeloAText(backup, fallbackTitle = '未命名文档', fallba
   };
 }
 
-/** 请求 /dop-api/opendoc（兼容有/无 scode，并对非法未转义 JSON 做安全容错） */
+/** 请求 /dop-api/opendoc（兼容有/无 scode，若 noEscape=1 返回非标准 JSON 则自动去掉该参数重试） */
 async function fetchOpenDocApi(params) {
-  const qs = new URLSearchParams({
-    id: params.urlDocId || params.docId,
-    doc_chunk_flag: '1',
-    normal: '1',
-    noEscape: '1',
-    outformat: '1',
-    t: String(Date.now()),
-  });
-  if (params.scode) qs.set('scode', params.scode);
-  if (params.xsrf) qs.set('xsrf', params.xsrf);
+  for (const useNoEscape of [true, false]) {
+    const qs = new URLSearchParams({
+      id: params.urlDocId || params.docId,
+      doc_chunk_flag: '1',
+      normal: '1',
+      outformat: '1',
+      t: String(Date.now()),
+    });
+    if (useNoEscape) qs.set('noEscape', '1');
+    if (params.scode) qs.set('scode', params.scode);
+    if (params.xsrf) qs.set('xsrf', params.xsrf);
 
-  const resp = await fetch(`/dop-api/opendoc?${qs.toString()}`, { credentials: 'include' });
-  if (!resp.ok) throw new Error(`API 请求失败: HTTP ${resp.status}`);
-  const text = await resp.text();
-  return JSON.parse(text);
+    const resp = await fetch(`/dop-api/opendoc?${qs.toString()}`, { credentials: 'include' });
+    if (!resp.ok) throw new Error(`API 请求失败: HTTP ${resp.status}`);
+    const text = await resp.text();
+    try {
+      return JSON.parse(text);
+    } catch (e) {
+      if (!useNoEscape) throw e;
+    }
+  }
+  throw new Error('opendoc 响应无法解析为 JSON');
 }
 
 /** 从 Melo 编辑器内存 tableStream 提取全部内嵌表格（按 tableId 索引，100% 精准还原 Canvas 渲染表格） */
