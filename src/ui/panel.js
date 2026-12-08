@@ -1,5 +1,6 @@
 /**
- * 产品级悬浮导出 UI（Shadow DOM 强隔离 + 原生 Popover / 键盘导航 + 可视化设置抽屉 + 非阻塞 Toast）
+ * 产品级悬浮导出 UI（v2 精修版）
+ * 特性：Shadow DOM 强隔离 + 纯矢量 SVG 图标 + 自由拖拽记住位置 + 一键折叠微圆标 + 智能视口翻转 Popover + 可视化设置抽屉
  */
 
 import { DOC_TYPE_META, detectCurrentDocType } from '../core/detector.js';
@@ -11,16 +12,28 @@ import { PANEL_STYLES } from './styles.js';
 
 const HOST_ID = 'tde-root-host';
 
+const ICONS = {
+  grip: `<svg class="tde-ico" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="5.5" cy="4" r="1.1"/><circle cx="10.5" cy="4" r="1.1"/><circle cx="5.5" cy="8" r="1.1"/><circle cx="10.5" cy="8" r="1.1"/><circle cx="5.5" cy="12" r="1.1"/><circle cx="10.5" cy="12" r="1.1"/></svg>`,
+  download: `<svg class="tde-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.5m0 0-3-3m3 3 3-3"/><path d="M2.5 11.5v1.2A1.3 1.3 0 0 0 3.8 14h8.4a1.3 1.3 0 0 0 1.3-1.3v-1.2"/></svg>`,
+  chevron: `<svg class="tde-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 6.2 3.5 3.6 3.5-3.6"/></svg>`,
+  minus: `<svg class="tde-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3.5 8h9"/></svg>`,
+  spinner: `<svg class="tde-ico tde-spin" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 2a6 6 0 1 0 6 6"/></svg>`,
+  check: `<svg class="tde-ico" viewBox="0 0 16 16" fill="none" stroke="#07c160" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 8.5 3.2 3.2L13 4.8"/></svg>`,
+  error: `<svg class="tde-ico" viewBox="0 0 16 16" fill="none" stroke="#ef4444" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8"/></svg>`,
+  info: `<svg class="tde-ico" viewBox="0 0 16 16" fill="none" stroke="#f59e0b" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 7v4m0-6.2v.2"/></svg>`,
+};
+
 export class ExporterUI {
   constructor() {
     this.host = null;
     this.shadow = null;
     this.docType = detectCurrentDocType();
-    this.activeTab = 'export'; // 'export' | 'settings'
+    this.activeTab = 'export';
     this.busy = false;
     this.toastTimer = null;
     this.supportsPopover = Object.hasOwn(HTMLElement.prototype, 'popover');
     this.panelOpen = false;
+    this.wasDragged = false;
   }
 
   mount() {
@@ -29,7 +42,6 @@ export class ExporterUI {
     const cfg = getConfig();
     this.host = document.createElement('div');
     this.host.id = HOST_ID;
-    this.applyHostAttributes(cfg);
 
     this.shadow = this.host.attachShadow({ mode: 'open' });
     const style = document.createElement('style');
@@ -47,33 +59,66 @@ export class ExporterUI {
     this.toastEl.setAttribute('aria-live', 'polite');
     this.wrap.appendChild(this.toastEl);
 
-    // 悬浮组合胶囊
+    // 展开态悬浮胶囊
     this.fabEl = document.createElement('div');
     this.fabEl.className = 'tde-fab';
+
+    this.dragHandle = document.createElement('div');
+    this.dragHandle.className = 'tde-drag-handle';
+    this.dragHandle.title = '按住拖动悬浮窗位置';
+    this.dragHandle.innerHTML = ICONS.grip;
 
     this.quickBtn = document.createElement('button');
     this.quickBtn.type = 'button';
     this.quickBtn.className = 'tde-quick-btn';
     this.quickBtn.addEventListener('click', () => {
+      if (this.wasDragged) return;
       const formats = getFormatOptions(this.docType);
       this.triggerExport(formats[0]?.id || 'md');
     });
 
     this.menuBtn = document.createElement('button');
     this.menuBtn.type = 'button';
-    this.menuBtn.className = 'tde-menu-btn';
+    this.menuBtn.className = 'tde-icon-btn';
     this.menuBtn.id = 'tde-menu-trigger';
     this.menuBtn.setAttribute('aria-haspopup', 'menu');
     this.menuBtn.setAttribute('aria-expanded', 'false');
     this.menuBtn.setAttribute('aria-label', '选择导出格式与设置');
     this.menuBtn.title = '选择导出格式 / 设置';
-    this.menuBtn.textContent = '▾';
+    this.menuBtn.innerHTML = ICONS.chevron;
 
+    this.collapseBtn = document.createElement('button');
+    this.collapseBtn.type = 'button';
+    this.collapseBtn.className = 'tde-icon-btn';
+    this.collapseBtn.setAttribute('aria-label', '收起悬浮窗');
+    this.collapseBtn.title = '收起为极简圆标';
+    this.collapseBtn.innerHTML = ICONS.minus;
+    this.collapseBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.closePanel();
+      updateConfig({ collapsed: true });
+    });
+
+    this.fabEl.appendChild(this.dragHandle);
     this.fabEl.appendChild(this.quickBtn);
     this.fabEl.appendChild(this.menuBtn);
+    this.fabEl.appendChild(this.collapseBtn);
     this.wrap.appendChild(this.fabEl);
 
-    // 紧跟触发器之后的 Popover 面板
+    // 收起态极简圆标
+    this.miniOrb = document.createElement('button');
+    this.miniOrb.type = 'button';
+    this.miniOrb.className = 'tde-mini-orb';
+    this.miniOrb.title = '腾讯文档导出（点击展开 / 按住拖动）';
+    this.miniOrb.setAttribute('aria-label', '展开腾讯文档导出面板');
+    this.miniOrb.innerHTML = ICONS.download;
+    this.miniOrb.addEventListener('click', () => {
+      if (this.wasDragged) return;
+      updateConfig({ collapsed: false });
+    });
+    this.wrap.appendChild(this.miniOrb);
+
+    // 弹出菜单
     this.panelEl = document.createElement('div');
     this.panelEl.className = 'tde-panel';
     this.panelEl.id = 'tde-export-panel';
@@ -82,12 +127,21 @@ export class ExporterUI {
     }
     this.wrap.appendChild(this.panelEl);
 
+    this.bindDrag(this.dragHandle);
+    this.bindDrag(this.miniOrb);
     this.bindMenuInteractions();
+    this.applyHostLayout(cfg);
     this.renderQuickButton();
     this.renderPanel();
 
+    window.addEventListener('resize', () => {
+      const c = getConfig();
+      if (c.customPos) this.applyHostLayout(c);
+      if (this.isPanelOpen()) this.positionPopoverNearTrigger();
+    });
+
     onConfigChange((newCfg) => {
-      this.applyHostAttributes(newCfg);
+      this.applyHostLayout(newCfg);
       if (this.activeTab === 'settings') this.renderPanel();
     });
 
@@ -95,14 +149,93 @@ export class ExporterUI {
     log(`UI 已挂载 (文档类型: ${this.docType}, v${SCRIPT_VERSION})`);
   }
 
-  applyHostAttributes(cfg) {
+  /** 应用停靠位置 / 拖拽坐标 / 收起态 / 主题 */
+  applyHostLayout(cfg) {
     if (!this.host) return;
-    this.host.setAttribute('data-pos', cfg.buttonPosition || 'bottom-right');
+    const collapsed = Boolean(cfg.collapsed);
+    this.fabEl.classList.toggle('tde-hidden', collapsed);
+    this.miniOrb.classList.toggle('tde-hidden', !collapsed);
+
     if (cfg.theme === 'light' || cfg.theme === 'dark') {
       this.host.setAttribute('data-theme', cfg.theme);
     } else {
       this.host.removeAttribute('data-theme');
     }
+
+    if (cfg.customPos && typeof cfg.customPos.x === 'number' && typeof cfg.customPos.y === 'number') {
+      this.host.removeAttribute('data-pos');
+      const maxX = Math.max(12, window.innerWidth - (collapsed ? 50 : 220));
+      const maxY = Math.max(12, window.innerHeight - 52);
+      const clampedX = Math.max(12, Math.min(maxX, cfg.customPos.x));
+      const clampedY = Math.max(12, Math.min(maxY, cfg.customPos.y));
+      this.host.style.left = `${Math.round(clampedX)}px`;
+      this.host.style.top = `${Math.round(clampedY)}px`;
+      this.host.style.right = 'auto';
+      this.host.style.bottom = 'auto';
+    } else {
+      this.host.style.left = '';
+      this.host.style.top = '';
+      this.host.style.right = '';
+      this.host.style.bottom = '';
+      this.host.setAttribute('data-pos', cfg.buttonPosition || 'bottom-right');
+    }
+  }
+
+  /** 绑定指针拖拽（位移 > 5px 判定为拖动，松手后自动夹紧视口并持久化） */
+  bindDrag(handleEl) {
+    let startX = 0;
+    let startY = 0;
+    let originLeft = 0;
+    let originTop = 0;
+    let dragging = false;
+
+    const onMove = (e) => {
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (!dragging && Math.hypot(dx, dy) > 5) {
+        dragging = true;
+        this.wasDragged = true;
+        this.fabEl.classList.add('is-dragging');
+        this.closePanel();
+      }
+      if (!dragging) return;
+
+      const hostRect = this.host.getBoundingClientRect();
+      const maxX = Math.max(8, window.innerWidth - hostRect.width - 8);
+      const maxY = Math.max(8, window.innerHeight - hostRect.height - 8);
+      const nextX = Math.max(8, Math.min(maxX, originLeft + dx));
+      const nextY = Math.max(8, Math.min(maxY, originTop + dy));
+
+      this.host.removeAttribute('data-pos');
+      this.host.style.left = `${Math.round(nextX)}px`;
+      this.host.style.top = `${Math.round(nextY)}px`;
+      this.host.style.right = 'auto';
+      this.host.style.bottom = 'auto';
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      this.fabEl.classList.remove('is-dragging');
+      if (dragging) {
+        const rect = this.host.getBoundingClientRect();
+        updateConfig({ customPos: { x: Math.round(rect.left), y: Math.round(rect.top) } });
+        setTimeout(() => { this.wasDragged = false; }, 60);
+      }
+      dragging = false;
+    };
+
+    handleEl.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      this.wasDragged = false;
+      const rect = this.host.getBoundingClientRect();
+      startX = e.clientX;
+      startY = e.clientY;
+      originLeft = rect.left;
+      originTop = rect.top;
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+    });
   }
 
   refreshDocType() {
@@ -115,26 +248,28 @@ export class ExporterUI {
     }
   }
 
+  /** 智能视口翻转定位：根据当前悬浮窗在屏幕的实际坐标自动向上/向下、向左/向右展开 */
   positionPopoverNearTrigger() {
-    if (!this.supportsPopover) return;
-    const rect = this.fabEl.getBoundingClientRect();
-    // 优先使用面板实际渲染尺寸，使菜单严格贴合悬浮胶囊 10px
-    const measuredW = this.panelEl.offsetWidth || 304;
+    const anchor = this.fabEl.classList.contains('tde-hidden') ? this.miniOrb : this.fabEl;
+    const rect = anchor.getBoundingClientRect();
+    const measuredW = this.panelEl.offsetWidth || 312;
     const measuredH = this.panelEl.offsetHeight || 360;
     const panelW = Math.min(measuredW, window.innerWidth - 24);
-    const panelH = Math.min(measuredH, window.innerHeight - 90);
-    const pos = getConfig().buttonPosition || 'bottom-right';
+    const panelH = Math.min(measuredH, window.innerHeight - 80);
 
-    let left = pos.includes('left') ? rect.left : rect.right - panelW;
+    // 水平方向：若右侧空间不足则与胶囊右缘对齐
+    let left = rect.right - panelW;
+    if (left < 12) left = rect.left;
     left = Math.max(12, Math.min(window.innerWidth - panelW - 12, left));
 
+    // 垂直方向：空间大的一侧优先展开
+    const spaceAbove = rect.top - 12;
+    const spaceBelow = window.innerHeight - rect.bottom - 12;
     let top;
-    if (pos.startsWith('top')) {
-      top = rect.bottom + 10;
-      if (top + panelH > window.innerHeight - 12) top = Math.max(12, rect.top - panelH - 10);
+    if (spaceAbove >= panelH + 10 || spaceAbove >= spaceBelow) {
+      top = Math.max(12, rect.top - panelH - 10);
     } else {
-      top = rect.top - panelH - 10;
-      if (top < 12) top = Math.min(window.innerHeight - panelH - 12, rect.bottom + 10);
+      top = Math.min(window.innerHeight - panelH - 12, rect.bottom + 10);
     }
 
     this.panelEl.style.left = `${Math.round(left)}px`;
@@ -152,6 +287,7 @@ export class ExporterUI {
       this.panelEl.classList.add('is-open');
       this.panelOpen = true;
       this.menuBtn.setAttribute('aria-expanded', 'true');
+      this.positionPopoverNearTrigger();
     }
     if (focusFirst) {
       const firstItem = this.panelEl.querySelector('.tde-item:not(:disabled)');
@@ -202,7 +338,6 @@ export class ExporterUI {
         if (opened) this.positionPopoverNearTrigger();
       });
     } else {
-      // 无原生 popover 时点击外部关闭
       document.addEventListener('click', (e) => {
         if (this.panelOpen && !e.composedPath().includes(this.host)) {
           this.closePanel();
@@ -210,7 +345,6 @@ export class ExporterUI {
       });
     }
 
-    // 键盘导航（Esc 关闭并恢复焦点，Up/Down/Home/End 在菜单项间移动）
     this.panelEl.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -238,13 +372,13 @@ export class ExporterUI {
 
     if (this.busy) {
       this.quickBtn.disabled = true;
-      this.quickBtn.innerHTML = `<span>⏳</span><span>导出中...</span>`;
+      this.quickBtn.innerHTML = `<span class="tde-accent-dot">${ICONS.spinner}</span><span>导出中...</span>`;
       return;
     }
 
     this.quickBtn.disabled = false;
     this.quickBtn.title = `一键导出当前${meta.label}为 ${defaultFmt?.label || fmtUpper}`;
-    this.quickBtn.innerHTML = `<span>${meta.icon}</span><span>导出 ${fmtUpper}</span><span class="tde-badge">${meta.badge}</span>`;
+    this.quickBtn.innerHTML = `<span class="tde-accent-dot">${ICONS.download}</span><span>导出 ${fmtUpper}</span><span class="tde-badge">${meta.badge}</span>`;
   }
 
   renderPanel() {
@@ -255,12 +389,11 @@ export class ExporterUI {
 
     this.panelEl.innerHTML = '';
 
-    // 顶部栏
     const header = document.createElement('div');
     header.className = 'tde-header';
     header.innerHTML = `
       <div>
-        <div class="tde-header-title">${meta.icon} ${meta.label}导出</div>
+        <div class="tde-header-title"><span style="color:var(--tde-brand);display:inline-flex">${ICONS.download}</span><span>${meta.label}导出</span></div>
         <div class="tde-header-sub">Tencent Docs Exporter v${SCRIPT_VERSION}</div>
       </div>
       <div class="tde-tabs" role="tablist">
@@ -307,7 +440,6 @@ export class ExporterUI {
         list.appendChild(item);
       }
 
-      // 分隔线 + 快速切换表格全表/当前表
       if (this.docType === 'sheet' || this.docType === 'smartsheet') {
         const hr = document.createElement('hr');
         hr.className = 'tde-sep';
@@ -322,7 +454,7 @@ export class ExporterUI {
           <div class="tde-item-top">
             <span>${cfg.exportAllSheets ? '☑' : '☐'} 导出全部工作表</span>
           </div>
-          <div class="tde-item-desc">${cfg.exportAllSheets ? '当前：自动拉取并导出所有工作表 Tab' : '当前：仅导出正在查看的单个工作表'}</div>
+          <div class="tde-item-desc">${cfg.exportAllSheets ? '自动拉取并导出所有工作表 Tab' : '仅导出当前正在查看的工作表'}</div>
         `;
         toggleBtn.addEventListener('click', () => {
           updateConfig({ exportAllSheets: !cfg.exportAllSheets });
@@ -337,7 +469,7 @@ export class ExporterUI {
       const box = document.createElement('div');
       box.className = 'tde-settings';
 
-      const addSelect = (label, hint, key, options) => {
+      const addSelect = (label, hint, key, options, onAfterChange) => {
         const row = document.createElement('div');
         row.className = 'tde-setting-row';
         const lbl = document.createElement('label');
@@ -350,7 +482,10 @@ export class ExporterUI {
           if (cfg[key] === val) opt.selected = true;
           sel.appendChild(opt);
         }
-        sel.addEventListener('change', () => updateConfig({ [key]: sel.value }));
+        sel.addEventListener('change', () => {
+          updateConfig({ [key]: sel.value });
+          onAfterChange?.();
+        });
         row.appendChild(lbl);
         row.appendChild(sel);
         box.appendChild(row);
@@ -373,27 +508,46 @@ export class ExporterUI {
         box.appendChild(row);
       };
 
-      addSelect('悬浮按钮位置', '自定义停靠角落', 'buttonPosition', [
-        ['bottom-right', '右下角'],
-        ['bottom-left', '左下角'],
-        ['top-right', '右上角'],
-        ['top-left', '左上角'],
-      ]);
+      addSelect(
+        '预设停靠角落',
+        '也可直接按住左侧圆点自由拖动',
+        'buttonPosition',
+        [
+          ['bottom-right', '右下角'],
+          ['bottom-left', '左下角'],
+          ['top-right', '右上角'],
+          ['top-left', '左上角'],
+        ],
+        () => updateConfig({ customPos: null })
+      );
 
-      addSelect('面板外观主题', '自动跟随系统或手动固定', 'theme', [
+      addSelect('面板外观主题', '跟随系统或手动锁定', 'theme', [
         ['auto', '跟随系统'],
         ['light', '浅色'],
         ['dark', '深色'],
       ]);
 
       addCheck('导出后复制到剪贴板', '文本类格式自动同步复制', 'autoCopyText');
-      addCheck('包含文档头元信息', 'Markdown/HTML 顶部附带来源与时间', 'includeFrontMeta');
+      addCheck('包含文档头元信息', 'MD / HTML / DOCX 附带来源与时间', 'includeFrontMeta');
       addCheck('导出全部工作表', '关闭则仅导出当前激活表格 Tab', 'exportAllSheets');
       addCheck('XLSX 保留公式', '关闭则优先写入计算结果值', 'preserveFormulas');
       addCheck('使用 <img> 标签', 'Markdown 图片输出 HTML img 标签', 'useImageTag');
 
-      const resetRow = document.createElement('div');
-      resetRow.style.cssText = 'display:flex;justify-content:flex-end;padding-top:4px;';
+      const actionsRow = document.createElement('div');
+      actionsRow.className = 'tde-actions-row';
+
+      if (cfg.customPos) {
+        const resetPosBtn = document.createElement('button');
+        resetPosBtn.type = 'button';
+        resetPosBtn.className = 'tde-tab';
+        resetPosBtn.textContent = '重置拖拽位置';
+        resetPosBtn.addEventListener('click', () => {
+          updateConfig({ customPos: null });
+          this.showToast('已复位至预设停靠角落', 'info', 2000);
+        });
+        actionsRow.appendChild(resetPosBtn);
+      }
+
       const resetBtn = document.createElement('button');
       resetBtn.type = 'button';
       resetBtn.className = 'tde-tab';
@@ -402,17 +556,16 @@ export class ExporterUI {
         resetConfig();
         this.showToast('已恢复默认设置', 'info', 2000);
       });
-      resetRow.appendChild(resetBtn);
-      box.appendChild(resetRow);
+      actionsRow.appendChild(resetBtn);
+      box.appendChild(actionsRow);
 
       this.panelEl.appendChild(box);
     }
 
-    // 底部信息
     const footer = document.createElement('div');
     footer.className = 'tde-footer';
     footer.innerHTML = `
-      <span>控制台: exportTencentDoc()</span>
+      <span>按住左侧圆点可任意拖动</span>
       <a class="tde-link" href="https://github.com/FrozenYears/TencentDocsExporter" target="_blank" rel="noopener">GitHub</a>
     `;
     this.panelEl.appendChild(footer);
@@ -423,9 +576,9 @@ export class ExporterUI {
       clearTimeout(this.toastTimer);
       this.toastTimer = null;
     }
-    const icons = { success: '✅', error: '❌', info: '⏳' };
+    const icon = level === 'success' ? ICONS.check : level === 'error' ? ICONS.error : ICONS.info;
     this.toastEl.setAttribute('data-level', level);
-    this.toastEl.textContent = `${icons[level] || 'ℹ️'} ${message}`;
+    this.toastEl.innerHTML = `${icon}<span>${message}</span>`;
     this.toastEl.classList.add('is-show');
 
     if (duration > 0) {

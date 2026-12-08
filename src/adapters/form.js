@@ -43,11 +43,82 @@ function findQuestionsArray(obj, depth = 0) {
   return null;
 }
 
+const WECOM_REPLY_TYPE_MAP = {
+  1: '文本题',
+  2: '单选题',
+  3: '多选题',
+  4: '地理位置',
+  5: '图片上传',
+  6: '文件上传',
+  9: '日期',
+  10: '时间',
+  11: '下拉选择',
+  14: '数字',
+  15: '手机号',
+  16: '邮箱',
+};
+
+/** 提取企业微信收集表 dvaApp._store 状态 */
+function extractWeComFormFromDva(win) {
+  const st = win.dvaApp?._store?.getState?.();
+  if (!st || typeof st !== 'object') return null;
+
+  const candidates = [st.create?.form, st.fill?.form, st.create?.form?.sourceForm];
+  for (const form of candidates) {
+    const items = form?.question?.items;
+    if (Array.isArray(items) && items.length > 0) {
+      return {
+        title: form.title || '',
+        desc: form.note || '',
+        raw: form,
+        questions: items.map((it) => ({
+          title: it.title || '',
+          type: WECOM_REPLY_TYPE_MAP[it.reply_type] || `题型${it.reply_type || ''}`,
+          required: Boolean(it.must_reply),
+          note: it.note || '',
+          options: (it.option_item || []).map((o) => o?.value || o?.text || '').filter(Boolean),
+        })),
+      };
+    }
+  }
+  return null;
+}
+
 export async function extractForm({ onProgress } = {}) {
   const win = getPageWindow();
   const params = extractDocParams();
   onProgress?.('正在解析收集表结构...');
 
+  // 1. 优先解析企业微信收集表 dvaApp._store
+  const wecomForm = extractWeComFormFromDva(win);
+  if (wecomForm) {
+    log(`从企业微信 dvaApp 提取到 ${wecomForm.questions.length} 道收集表题目`);
+    const blocks = [];
+    if (wecomForm.desc) blocks.push({ type: 'blockquote', spans: [{ text: wecomForm.desc }] });
+    wecomForm.questions.forEach((q, idx) => {
+      const req = q.required ? '（必填）' : '';
+      blocks.push({
+        type: 'heading',
+        level: 3,
+        spans: [{ text: `${idx + 1}. ${q.title} [${q.type}]${req}` }],
+      });
+      if (q.note) blocks.push({ type: 'paragraph', spans: [{ text: q.note }] });
+      for (const opt of q.options) {
+        blocks.push({ type: 'list_item', ordered: false, indent: 0, spans: [{ text: opt }] });
+      }
+    });
+    return {
+      kind: 'document',
+      title: wecomForm.title || params.title,
+      creator: params.creator,
+      sourceType: 'form',
+      blocks,
+      images: [],
+      rawData: wecomForm.raw,
+    };
+  }
+
+  // 2. 腾讯文档主站 preData / tempData
   const formInfo = win.preData?.formInfo || win.tempData?.formInfo || win.preData?.editFormInfo || null;
   const blocks = [];
   const rawQuestions = findQuestionsArray(formInfo) || [];

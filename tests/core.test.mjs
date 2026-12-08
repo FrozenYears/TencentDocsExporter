@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
 
 import { buildZip, crc32 } from '../src/core/zip.js';
-import { buildXlsx, colIndexToLetter } from '../src/core/xlsx.js';
+import { buildXlsx, colIndexToLetter, normalizeArgb } from '../src/core/xlsx.js';
+import { buildDocx } from '../src/core/docx.js';
 import { DOC_TYPES, detectDocTypeFromSignals, isDocumentPage } from '../src/core/detector.js';
-import { parseDocMutations } from '../src/adapters/doc.js';
+import { parseDocMutations, parseMeloAText } from '../src/adapters/doc.js';
 import { parseSmartSheetPayload } from '../src/adapters/smartsheet.js';
 import { buildBoardTrees } from '../src/adapters/board.js';
 import { renderDocumentToHtml, renderDocumentToMarkdown, renderDocumentToText } from '../src/exporters/document.js';
@@ -247,4 +248,102 @@ test('白板/导图/流程图树构建与 OPML/Mermaid 导出', () => {
   const opml = renderMindBoardToOpml(ir);
   assert.match(opml, /<opml version="2\.0">/);
   assert.match(opml, /text="子节点 A1"/);
+});
+
+test('全样式 XLSX 引擎：保留带样式空单元格、背景色、四边边框、原生数字格式与真实行列宽', () => {
+  assert.equal(normalizeArgb('#fff2cc'), 'FFFFF2CC');
+  assert.equal(normalizeArgb({ red: 48, green: 123, blue: 82 }), 'FF307B52');
+
+  const bytes = buildXlsx([
+    {
+      name: 'Quotation',
+      hasNativeStyles: true,
+      colWidthsPx: [25, 120],
+      rowHeightsPx: [39, 24],
+      rows: [
+        [
+          // 带背景色和边框的空单元格必须保留
+          {
+            value: null,
+            text: '',
+            style: {
+              fill: '#fff2cc',
+              border: { top: { style: 'medium', color: '#307b52' } },
+            },
+          },
+          {
+            value: 0.17,
+            text: '17.00%',
+            style: {
+              font: { name: 'Microsoft YaHei', size: 26, bold: true, color: '#000000' },
+              alignment: { horizontal: 'right', vertical: 'center', wrapText: true },
+              numFmt: '0.00%',
+            },
+          },
+        ],
+      ],
+    },
+  ]);
+
+  const xml = Buffer.from(bytes).toString('utf8');
+  assert.match(xml, /FFFFF2CC/);
+  assert.match(xml, /style="medium"><color rgb="FF307B52"/);
+  assert.match(xml, /formatCode="0\.00%"/);
+  assert.match(xml, /wrapText="1"/);
+  assert.match(xml, /<sz val="26"\/>/);
+  assert.match(xml, /<c r="A1" s="\d+"\/>/); // 空样式单元格已输出
+});
+
+test('原生 DOCX 生成器 & Melo AText 解码 & mutations 空单元格不断表回归', () => {
+  // 1) Melo AText 解码（含标题、列表、内嵌表格占位符、忽略 \x0f 后的 list-template）
+  const atextIr = parseMeloAText(
+    {
+      atext: '项目概览\n*\n第一条\n\x0f\n\n',
+      attribs: '*0+4*0+1*1+1*1+1*2+3*2+1+3',
+      apoolRichText: {
+        0: ['pap-stylesheet-name', 'heading2'],
+        1: ['table', 'bt6c8r'],
+        2: ['pap-list-id', 'list1'],
+      },
+    },
+    '项目总结',
+    'Alice',
+    {
+      bt6c8r: [
+        ['阶段', '进度'],
+        ['评审', '已完成'],
+      ],
+    }
+  );
+  assert.ok(atextIr);
+  assert.equal(atextIr.blocks.some((b) => b.type === 'heading' && b.level === 2), true);
+  assert.equal(atextIr.blocks.some((b) => b.type === 'table' && b.rows.length === 2), true);
+  assert.equal(atextIr.blocks.some((b) => b.type === 'list_item'), true);
+
+  // 2) DOCX 构建校验
+  const docxBytes = buildDocx(atextIr, { includeFrontMeta: true });
+  assert.equal(docxBytes[0], 0x50);
+  assert.equal(docxBytes[1], 0x4b);
+  const docxText = Buffer.from(docxBytes).toString('utf8');
+  assert.match(docxText, /word\/document\.xml/);
+  assert.match(docxText, /<w:tbl>/);
+  assert.match(docxText, /项目概览/);
+  assert.match(docxText, /评审/);
+
+  // 3) Doc mutations 空单元格不断表回归
+  const rawWithEmptyCell = '\x1a列1\r\x07列2\r\x07\x06值1\r\x07\r\x07\x06值2\r\x07备注';
+  const mutIr = parseDocMutations({
+    clientVars: {
+      title: '测试表',
+      collab_client_vars: {
+        initialAttributedText: {
+          text: [{ commands: [{ mutations: [{ ty: 'is', s: rawWithEmptyCell }] }] }],
+        },
+      },
+    },
+  });
+  const tables = mutIr.blocks.filter((b) => b.type === 'table');
+  assert.equal(tables.length, 1);
+  assert.equal(tables[0].rows.length, 3);
+  assert.deepEqual(tables[0].rows[1], ['值1', '']);
 });

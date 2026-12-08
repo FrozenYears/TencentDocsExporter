@@ -5,6 +5,7 @@
 import { escapeHtml, sanitizeFileName } from '../core/env.js';
 import { fetchBinaryAsset, guessImageExt } from '../core/download.js';
 import { buildZip } from '../core/zip.js';
+import { buildDocx } from '../core/docx.js';
 
 function escapeMdCell(text) {
   return String(text ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, '<br>');
@@ -308,6 +309,44 @@ export async function buildDocumentZipBundle(ir, config = {}, onProgress) {
     bytes: buildZip(zipEntries),
     filename: `${safeName}.zip`,
     localizedImages: overrideMap.size,
+    totalImages: uniqueUrls.length,
+  };
+}
+
+/** 文档 IR -> 原生 Word (.docx)，自动下载并内嵌文档中的图片 */
+export async function buildDocumentDocxBundle(ir, config = {}, onProgress) {
+  const safeName = sanitizeFileName(ir.title);
+  const uniqueUrls = [...new Set((ir.images || []).map((i) => i.url).filter(Boolean))];
+  const embeddedImages = new Map();
+
+  if (uniqueUrls.length > 0) {
+    for (let i = 0; i < uniqueUrls.length; i++) {
+      const url = uniqueUrls[i];
+      onProgress?.(`正在嵌入 Word 图片 (${i + 1}/${uniqueUrls.length})...`);
+      const asset = await fetchBinaryAsset(url);
+      if (asset && asset.bytes.length > 0) {
+        const ext = guessImageExt(url, asset.contentType);
+        const imgMeta = (ir.images || []).find((x) => x.url === url);
+        embeddedImages.set(url, {
+          bytes: asset.bytes,
+          ext,
+          width: imgMeta?.width,
+          height: imgMeta?.height,
+        });
+      }
+    }
+  }
+
+  onProgress?.('正在生成 Word (.docx) 文档...');
+  const bytes = buildDocx(ir, {
+    includeFrontMeta: config.includeFrontMeta !== false,
+    embeddedImages,
+  });
+
+  return {
+    bytes,
+    filename: `${safeName}.docx`,
+    embeddedCount: embeddedImages.size,
     totalImages: uniqueUrls.length,
   };
 }

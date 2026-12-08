@@ -7,6 +7,7 @@ import { sanitizeFileName } from '../core/env.js';
 import { copyToClipboard, downloadBlob, downloadText } from '../core/download.js';
 import { extractByDocType } from '../adapters/index.js';
 import {
+  buildDocumentDocxBundle,
   buildDocumentZipBundle,
   renderDocumentToHtml,
   renderDocumentToMarkdown,
@@ -140,7 +141,17 @@ export async function runExport({ docType, format, config, onProgress }) {
     }
   } else {
     // kind === 'document' (doc / smartcanvas / markdown / form / resume)
-    if (format === 'zip') {
+    if (format === 'docx') {
+      const bundle = await buildDocumentDocxBundle(ir, config, onProgress);
+      filename = bundle.filename;
+      downloadBlob(
+        new Blob([bundle.bytes], {
+          type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        }),
+        bundle.filename
+      );
+      summary = `已导出 Word 文档${bundle.totalImages ? `（嵌入图片 ${bundle.embeddedCount}/${bundle.totalImages} 张）` : ''}`;
+    } else if (format === 'zip') {
       const bundle = await buildDocumentZipBundle(ir, config, onProgress);
       filename = bundle.filename;
       downloadBlob(new Blob([bundle.bytes], { type: 'application/zip' }), bundle.filename);

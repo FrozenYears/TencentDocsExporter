@@ -260,8 +260,12 @@
   var DEFAULT_CONFIG = {
     buttonPosition: "bottom-right",
     // 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left'
+    customPos: null,
+    // 用户拖拽后的自定义坐标 { x: number, y: number }，为 null 时走预设角落
+    collapsed: false,
+    // 是否收起为极简圆标
     includeFrontMeta: true,
-    // Markdown/HTML 顶部是否包含来源/作者/导出时间元信息
+    // Markdown/HTML/DOCX 顶部是否包含来源/作者/导出时间元信息
     autoCopyText: true,
     // 导出文本类格式（MD/TXT/CSV）时是否顺带复制到剪贴板
     useImageTag: false,
@@ -576,11 +580,6 @@
       }
       const plainPreserve = cleanControlChars(line, true);
       const plain = plainPreserve.trim();
-      if (!plain || line.trim() === CTRL.HEADING_MARK) {
-        flushTable();
-        if (inCode) codeLines.push("");
-        continue;
-      }
       if (line.startsWith(CTRL.TABLE_HEADER_START)) {
         flushCode();
         flushTable();
@@ -602,6 +601,11 @@
         }
         if (tableRows.length === 0) tableRows.push([]);
         tableRows[tableRows.length - 1].push(cleanControlChars(line.slice(1)));
+        continue;
+      }
+      if (!plain || line.trim() === CTRL.HEADING_MARK) {
+        flushTable();
+        if (inCode) codeLines.push("");
         continue;
       }
       flushTable();
@@ -772,6 +776,163 @@
       images
     };
   }
+  function parseMeloAText(backup, fallbackTitle = "未命名文档", fallbackCreator = "未知", domTables = []) {
+    const atext = backup?.atext;
+    const attribs = backup?.attribs;
+    const apool = backup?.apoolRichText || backup?.apool?.numToAttrib || null;
+    if (typeof atext !== "string" || !atext || typeof attribs !== "string" || !apool) {
+      return null;
+    }
+    const segments = [];
+    const tokenRe = /\*([0-9a-z]+)|(?:\|[0-9a-z]+)?\+([0-9a-z]+)/g;
+    let activeAttrIds = [];
+    let cursor = 0;
+    let match;
+    while ((match = tokenRe.exec(attribs)) !== null) {
+      if (match[1] !== void 0) {
+        activeAttrIds.push(parseInt(match[1], 36));
+      } else if (match[2] !== void 0) {
+        const len = parseInt(match[2], 36);
+        const chunk = atext.slice(cursor, cursor + len);
+        cursor += len;
+        const attrs = {};
+        for (const id of activeAttrIds) {
+          const pair = apool[String(id)];
+          if (Array.isArray(pair) && pair.length >= 2) {
+            attrs[pair[0]] = pair[1];
+          }
+        }
+        segments.push({ text: chunk, attrs });
+        activeAttrIds = [];
+      }
+    }
+    if (cursor < atext.length) {
+      segments.push({ text: atext.slice(cursor), attrs: {} });
+    }
+    const listTemplateFormat = /* @__PURE__ */ new Map();
+    let inTemplateStory = false;
+    for (const seg of segments) {
+      if (seg.attrs["story-type"] === "list-template") inTemplateStory = true;
+      if (inTemplateStory && seg.attrs["pap-list-template-id"] && seg.attrs["list-format"]) {
+        listTemplateFormat.set(seg.attrs["pap-list-template-id"], seg.attrs["list-format"]);
+      }
+    }
+    const lines = [{ parts: [], paraAttrs: {} }];
+    let stopped = false;
+    for (const seg of segments) {
+      if (stopped) break;
+      if (seg.attrs["story-type"] === "list-template" || seg.attrs.flowid === "LSTTMP") {
+        stopped = true;
+        break;
+      }
+      let text = seg.text;
+      const ctrlIdx = text.indexOf("");
+      if (ctrlIdx !== -1) {
+        text = text.slice(0, ctrlIdx);
+        stopped = true;
+      }
+      if (!text) continue;
+      const pieces = text.split("\n");
+      for (let i = 0; i < pieces.length; i++) {
+        const curLine = lines[lines.length - 1];
+        const partText = pieces[i];
+        for (const [k, v] of Object.entries(seg.attrs)) {
+          if (k.startsWith("pap-") || k === "table" || k === "blockquote" || k === "codeblock" || k === "list" || k === "heading") {
+            curLine.paraAttrs[k] = v;
+          }
+        }
+        if (partText.length > 0) {
+          curLine.parts.push({ text: partText, attrs: seg.attrs });
+        }
+        if (i < pieces.length - 1) {
+          lines.push({ parts: [], paraAttrs: {} });
+        }
+      }
+    }
+    const blocks = [];
+    const images = [];
+    let tableIdx = 0;
+    const docTitle = cleanControlChars(fallbackTitle) || "未命名文档";
+    for (const ln of lines) {
+      const pa = ln.paraAttrs || {};
+      if (pa.table) {
+        const matchedTable = (domTables && !Array.isArray(domTables) ? domTables[pa.table] : null) || (Array.isArray(domTables) ? domTables[tableIdx] : null);
+        if (matchedTable && matchedTable.length > 0) {
+          blocks.push({ type: "table", rows: matchedTable });
+          tableIdx++;
+        }
+      }
+      const spans = [];
+      let hasImageInLine = false;
+      for (const part of ln.parts) {
+        const a = part.attrs || {};
+        const imgUrl = a.image || a.img || a["image-url"] || "";
+        if (typeof imgUrl === "string" && imgUrl.startsWith("http")) {
+          blocks.push({ type: "image", url: imgUrl, alt: a["image-alt"] || "image" });
+          images.push({ url: imgUrl, alt: a["image-alt"] || "image" });
+          hasImageInLine = true;
+          continue;
+        }
+        let txt = part.text.replace(/[\x00-\x08\x0b-\x1f]/g, "");
+        if (a.table && txt.trim() === "*") continue;
+        if (!txt) continue;
+        const sp = {
+          text: txt,
+          bold: a.bold === "true" || a.bold === true,
+          italic: a.italic === "true" || a.italic === true,
+          underline: a.underline === "true" || a.underline === true,
+          strike: a.strikethrough === "true" || a.strike === "true" || a.strike === true,
+          code: Boolean(a.code || a["inline-code"]),
+          color: typeof a.color === "string" && a.color.startsWith("#") ? a.color : "",
+          link: typeof a.link === "string" && a.link.startsWith("http") ? a.link : typeof a.hyperlink === "string" ? a.hyperlink : ""
+        };
+        const prev = spans[spans.length - 1];
+        if (prev && prev.bold === sp.bold && prev.italic === sp.italic && prev.underline === sp.underline && prev.strike === sp.strike && prev.code === sp.code && prev.color === sp.color && prev.link === sp.link) {
+          prev.text += sp.text;
+        } else {
+          spans.push(sp);
+        }
+      }
+      while (spans.length > 0 && spans[0].text.trim() === "") spans.shift();
+      if (spans.length > 0) spans[0].text = spans[0].text.replace(/^\s+/, "");
+      if (spans.length === 0) continue;
+      const plain = spans.map((s) => s.text).join("").trim();
+      if (!plain && !hasImageInLine) continue;
+      const styleName = String(pa["pap-stylesheet-name"] || pa.heading || "").toLowerCase();
+      const hm = styleName.match(/heading\s*(\d)|title/);
+      if (hm) {
+        const level = hm[1] ? Math.min(6, Math.max(1, Number(hm[1]))) : 1;
+        blocks.push({ type: "heading", level, spans });
+        continue;
+      }
+      if (pa["pap-list-id"] || pa.list) {
+        const tplId = pa["pap-list-template-id"];
+        const fmt = String(listTemplateFormat.get(tplId) || pa.list || "").toLowerCase();
+        const ordered = /number|decimal|letter|roman|ordered/.test(fmt);
+        const indent = Number(pa["pap-list-level"] || 0);
+        blocks.push({ type: "list_item", ordered, indent, spans });
+        continue;
+      }
+      if (pa.blockquote) {
+        blocks.push({ type: "blockquote", spans });
+        continue;
+      }
+      if (pa.codeblock) {
+        blocks.push({ type: "code", lang: "", code: plain });
+        continue;
+      }
+      blocks.push({ type: "paragraph", spans });
+    }
+    log(`Melo AText 解析完成: ${blocks.length} 个块, ${images.length} 张图片`);
+    return {
+      kind: "document",
+      title: docTitle,
+      creator: fallbackCreator,
+      sourceType: "doc",
+      blocks,
+      images
+    };
+  }
   async function fetchOpenDocApi(params) {
     const qs = new URLSearchParams({
       id: params.urlDocId || params.docId,
@@ -785,11 +946,93 @@
     if (params.xsrf) qs.set("xsrf", params.xsrf);
     const resp = await fetch(`/dop-api/opendoc?${qs.toString()}`, { credentials: "include" });
     if (!resp.ok) throw new Error(`API 请求失败: HTTP ${resp.status}`);
-    return resp.json();
+    const text = await resp.text();
+    return JSON.parse(text);
+  }
+  function collectMeloTables(win) {
+    const tableMap = {};
+    try {
+      const ts = win.pad?.editor?.getDataEngine?.()?.getTextStream?.();
+      const tbls = ts?.tableStream;
+      if (!ts || !tbls || typeof tbls.createTableIter !== "function") return tableMap;
+      const tIter = tbls.createTableIter();
+      do {
+        const tRng = tIter.getRange?.();
+        const tProp = tIter.getProperty?.();
+        if (!tProp || !tRng || tRng.isEmpty?.()) continue;
+        const expectedCols = Array.isArray(tProp.colWidths) ? tProp.colWidths.length : 0;
+        const rows = [];
+        const rIter = tbls.createTableRowIter(tRng);
+        do {
+          const rRng = rIter.getRange?.();
+          if (!rRng || rRng.isEmpty?.()) continue;
+          const cells = [];
+          const cIter = tbls.createTableCellIter(rRng);
+          do {
+            const cRng = cIter.getRange?.();
+            if (!cRng || cRng.isEmpty?.()) continue;
+            const raw = ts.readText(cRng.begin(), cRng.length()) || "";
+            const cleaned = raw.replace(/[\x00-\x08\x0b-\x1f]/g, "").replace(/\r?\n/g, " ").trim();
+            cells.push(cleaned);
+          } while (cIter.next?.());
+          if (expectedCols > 0 && cells.length > expectedCols) {
+            cells.length = expectedCols;
+          } else if (cells.length > 1 && cells[cells.length - 1] === "" && expectedCols === 0) {
+          }
+          if (cells.length > 0) rows.push(cells);
+        } while (rIter.next?.());
+        if (rows.length > 0 && tProp.tableId) {
+          tableMap[tProp.tableId] = rows;
+        }
+      } while (tIter.next?.());
+    } catch (e) {
+      warn("Melo tableStream 提取失败", e);
+    }
+    return tableMap;
+  }
+  function collectDomTables() {
+    const tables = [];
+    for (const tbl of document.querySelectorAll("table")) {
+      if (tbl.closest("#tde-root-host")) continue;
+      const rows = [];
+      for (const tr of tbl.querySelectorAll("tr")) {
+        const cells = [...tr.querySelectorAll("th,td")].map((td) => td.innerText.replace(/\s+/g, " ").trim());
+        if (cells.length > 0) rows.push(cells);
+      }
+      if (rows.length > 0) tables.push(rows);
+    }
+    return tables;
   }
   async function extractDoc({ onProgress } = {}) {
     const win = getPageWindow();
     const params = extractDocParams();
+    onProgress?.("正在读取编辑器文档模型...");
+    try {
+      const meloBackup = win.pad?.meloApi?.getCurrentDataBackup?.();
+      if (meloBackup && meloBackup.atext && meloBackup.attribs) {
+        const meloTables = collectMeloTables(win);
+        const tableSource = Object.keys(meloTables).length > 0 ? meloTables : collectDomTables();
+        const parsedAtext = parseMeloAText(meloBackup, params.title, params.creator, tableSource);
+        if (parsedAtext && (parsedAtext.blocks.length > 0 || parsedAtext.images.length > 0)) {
+          try {
+            const allImgs = win.pad.meloApi.getAllImageUrl?.() || [];
+            const seen = new Set(parsedAtext.images.map((i) => i.url));
+            for (const u of allImgs) {
+              const url = typeof u === "string" ? u : u?.url || u?.src;
+              if (url && url.startsWith("http") && !seen.has(url)) {
+                seen.add(url);
+                parsedAtext.images.push({ url, alt: "image" });
+                parsedAtext.blocks.push({ type: "image", url, alt: "image" });
+              }
+            }
+          } catch (_) {
+          }
+          return parsedAtext;
+        }
+      }
+    } catch (e) {
+      warn("Melo AText 解析失败，尝试 mutations 通道", e);
+    }
     onProgress?.("正在解析文档数据结构...");
     const cachedCandidates = [win.openDocResponseText, win.clientVars];
     for (const cand of cachedCandidates) {
@@ -1015,8 +1258,676 @@
     );
   }
 
+  // src/core/zip.js
+  var CRC_TABLE = (() => {
+    const table = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let j = 0; j < 8; j++) {
+        c = c & 1 ? 3988292384 ^ c >>> 1 : c >>> 1;
+      }
+      table[i] = c >>> 0;
+    }
+    return table;
+  })();
+  function crc32(bytes) {
+    let crc = 4294967295;
+    for (let i = 0; i < bytes.length; i++) {
+      crc = CRC_TABLE[(crc ^ bytes[i]) & 255] ^ crc >>> 8;
+    }
+    return (crc ^ 4294967295) >>> 0;
+  }
+  var textEncoder = new TextEncoder();
+  function toUint8Array(data) {
+    if (data instanceof Uint8Array) return data;
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    return textEncoder.encode(String(data ?? ""));
+  }
+  function getDosDateTime(date = /* @__PURE__ */ new Date()) {
+    const year = Math.max(1980, date.getFullYear()) - 1980;
+    const dosTime = (date.getHours() & 31) << 11 | (date.getMinutes() & 63) << 5 | date.getSeconds() >> 1 & 31;
+    const dosDate = (year & 127) << 9 | (date.getMonth() + 1 & 15) << 5 | date.getDate() & 31;
+    return { dosTime, dosDate };
+  }
+  function buildZip(entries) {
+    const { dosTime, dosDate } = getDosDateTime();
+    const localParts = [];
+    const centralParts = [];
+    let offset = 0;
+    for (const entry of entries) {
+      const cleanName = String(entry.name || "file").replace(/^\/+/, "");
+      const nameBytes = textEncoder.encode(cleanName);
+      const dataBytes = toUint8Array(entry.data);
+      const checksum = crc32(dataBytes);
+      const size = dataBytes.length;
+      const localHeader = new Uint8Array(30 + nameBytes.length);
+      const lv = new DataView(localHeader.buffer);
+      lv.setUint32(0, 67324752, true);
+      lv.setUint16(4, 20, true);
+      lv.setUint16(6, 2048, true);
+      lv.setUint16(8, 0, true);
+      lv.setUint16(10, dosTime, true);
+      lv.setUint16(12, dosDate, true);
+      lv.setUint32(14, checksum, true);
+      lv.setUint32(18, size, true);
+      lv.setUint32(22, size, true);
+      lv.setUint16(26, nameBytes.length, true);
+      lv.setUint16(28, 0, true);
+      localHeader.set(nameBytes, 30);
+      localParts.push(localHeader, dataBytes);
+      const centralHeader = new Uint8Array(46 + nameBytes.length);
+      const cv = new DataView(centralHeader.buffer);
+      cv.setUint32(0, 33639248, true);
+      cv.setUint16(4, 20, true);
+      cv.setUint16(6, 20, true);
+      cv.setUint16(8, 2048, true);
+      cv.setUint16(10, 0, true);
+      cv.setUint16(12, dosTime, true);
+      cv.setUint16(14, dosDate, true);
+      cv.setUint32(16, checksum, true);
+      cv.setUint32(20, size, true);
+      cv.setUint32(24, size, true);
+      cv.setUint16(28, nameBytes.length, true);
+      cv.setUint16(30, 0, true);
+      cv.setUint16(32, 0, true);
+      cv.setUint16(34, 0, true);
+      cv.setUint16(36, 0, true);
+      cv.setUint32(38, 0, true);
+      cv.setUint32(42, offset, true);
+      centralHeader.set(nameBytes, 46);
+      centralParts.push(centralHeader);
+      offset += localHeader.length + dataBytes.length;
+    }
+    let centralSize = 0;
+    for (const part of centralParts) centralSize += part.length;
+    const eocd = new Uint8Array(22);
+    const ev = new DataView(eocd.buffer);
+    ev.setUint32(0, 101010256, true);
+    ev.setUint16(4, 0, true);
+    ev.setUint16(6, 0, true);
+    ev.setUint16(8, entries.length, true);
+    ev.setUint16(10, entries.length, true);
+    ev.setUint32(12, centralSize, true);
+    ev.setUint32(16, offset, true);
+    ev.setUint16(20, 0, true);
+    const totalSize = offset + centralSize + eocd.length;
+    const output = new Uint8Array(totalSize);
+    let cursor = 0;
+    for (const part of localParts) {
+      output.set(part, cursor);
+      cursor += part.length;
+    }
+    for (const part of centralParts) {
+      output.set(part, cursor);
+      cursor += part.length;
+    }
+    output.set(eocd, cursor);
+    return output;
+  }
+
+  // src/core/xlsx.js
+  function colIndexToLetter(colIndex) {
+    let n = colIndex + 1;
+    let s = "";
+    while (n > 0) {
+      const mod = (n - 1) % 26;
+      s = String.fromCharCode(65 + mod) + s;
+      n = Math.floor((n - 1) / 26);
+    }
+    return s;
+  }
+  function normalizeArgb(color) {
+    if (!color) return null;
+    if (typeof color === "object") {
+      if (color.hex) return normalizeArgb(color.hex);
+      if (typeof color.red === "number" && typeof color.green === "number" && typeof color.blue === "number") {
+        const r = Math.max(0, Math.min(255, Math.round(color.red)));
+        const g = Math.max(0, Math.min(255, Math.round(color.green)));
+        const b = Math.max(0, Math.min(255, Math.round(color.blue)));
+        const toHex = (n) => n.toString(16).padStart(2, "0").toUpperCase();
+        return `FF${toHex(r)}${toHex(g)}${toHex(b)}`;
+      }
+      if (color.argb) return normalizeArgb(color.argb);
+      if (color.rgb) return normalizeArgb(color.rgb);
+      return null;
+    }
+    const s = String(color).trim();
+    if (!s || s === "transparent" || s === "none") return null;
+    const hexMatch = s.match(/^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/);
+    if (hexMatch) {
+      let h = hexMatch[1].toUpperCase();
+      if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+      if (h.length === 6) return `FF${h}`;
+      return h;
+    }
+    const rgbMatch = s.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+    if (rgbMatch) {
+      const toHex = (n) => Math.max(0, Math.min(255, Number(n))).toString(16).padStart(2, "0").toUpperCase();
+      return `FF${toHex(rgbMatch[1])}${toHex(rgbMatch[2])}${toHex(rgbMatch[3])}`;
+    }
+    return null;
+  }
+  function makeUniqueSheetNames(sheets) {
+    const used = /* @__PURE__ */ new Set();
+    return sheets.map((s, idx) => {
+      const base = String(s.name || `Sheet${idx + 1}`).replace(/[:\\/?*[\]]/g, "_").trim().slice(0, 31) || `Sheet${idx + 1}`;
+      let name = base;
+      let counter = 1;
+      while (used.has(name.toLowerCase())) {
+        const suffix = `_${counter++}`;
+        name = base.slice(0, 31 - suffix.length) + suffix;
+      }
+      used.add(name.toLowerCase());
+      return name;
+    });
+  }
+  function estimateDisplayWidth(text) {
+    const str = String(text ?? "");
+    let maxLine = 0;
+    for (const line of str.split(/\r?\n/)) {
+      let w = 0;
+      for (const ch of line) {
+        w += ch.charCodeAt(0) > 255 ? 2 : 1;
+      }
+      if (w > maxLine) maxLine = w;
+    }
+    return maxLine;
+  }
+  function pxToExcelColWidth(px) {
+    if (!px || px <= 0) return 10;
+    return Math.max(1.8, Math.min(120, Number(((px + 6) / 7).toFixed(2))));
+  }
+  function pxToPt(px) {
+    if (!px || px <= 0) return 19.5;
+    return Math.max(6, Math.min(409, Number((px * 0.78).toFixed(2))));
+  }
+  var StyleRegistry = class {
+    constructor() {
+      this.numFmtMap = /* @__PURE__ */ new Map();
+      this.numFmts = [];
+      this.fontMap = /* @__PURE__ */ new Map();
+      this.fonts = [];
+      this.registerFont({ name: "Microsoft YaHei", size: 10, color: "FF000000" });
+      this.fillMap = /* @__PURE__ */ new Map();
+      this.fills = [
+        '<fill><patternFill patternType="none"/></fill>',
+        '<fill><patternFill patternType="gray125"/></fill>'
+      ];
+      this.fillMap.set("__none__", 0);
+      this.borderMap = /* @__PURE__ */ new Map();
+      this.borders = ["<border><left/><right/><top/><bottom/><diagonal/></border>"];
+      this.borderMap.set("__none__", 0);
+      this.xfMap = /* @__PURE__ */ new Map();
+      this.xfs = ['<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'];
+      this.xfMap.set("__default__", 0);
+    }
+    registerNumFmt(code) {
+      if (!code || typeof code !== "string") return 0;
+      const trimmed = code.trim();
+      if (!trimmed || trimmed.toLowerCase() === "general") return 0;
+      let id = this.numFmtMap.get(trimmed);
+      if (id === void 0) {
+        id = 164 + this.numFmts.length;
+        this.numFmts.push({ id, code: trimmed });
+        this.numFmtMap.set(trimmed, id);
+      }
+      return id;
+    }
+    registerFont(font) {
+      if (!font) return 0;
+      const name = font.name || "Microsoft YaHei";
+      const size = Number(font.size) > 0 ? Number(font.size) : 10;
+      const bold = Boolean(font.bold);
+      const italic = Boolean(font.italic);
+      const underline = Boolean(font.underline);
+      const strike = Boolean(font.strike);
+      const color = normalizeArgb(font.color) || "FF000000";
+      const key = `${name}|${size}|${bold ? 1 : 0}|${italic ? 1 : 0}|${underline ? 1 : 0}|${strike ? 1 : 0}|${color}`;
+      let id = this.fontMap.get(key);
+      if (id === void 0) {
+        const parts = [];
+        if (bold) parts.push("<b/>");
+        if (italic) parts.push("<i/>");
+        if (underline) parts.push("<u/>");
+        if (strike) parts.push("<strike/>");
+        parts.push(`<sz val="${size}"/>`);
+        parts.push(`<color rgb="${color}"/>`);
+        parts.push(`<name val="${escapeXml(name)}"/>`);
+        id = this.fonts.length;
+        this.fonts.push(`<font>${parts.join("")}</font>`);
+        this.fontMap.set(key, id);
+      }
+      return id;
+    }
+    registerFill(colorInput) {
+      const argb = normalizeArgb(colorInput);
+      if (!argb) return 0;
+      let id = this.fillMap.get(argb);
+      if (id === void 0) {
+        id = this.fills.length;
+        this.fills.push(
+          `<fill><patternFill patternType="solid"><fgColor rgb="${argb}"/><bgColor indexed="64"/></patternFill></fill>`
+        );
+        this.fillMap.set(argb, id);
+      }
+      return id;
+    }
+    registerBorder(border) {
+      if (!border) return 0;
+      const sides = ["left", "right", "top", "bottom"];
+      const parts = [];
+      const keyParts = [];
+      let hasAny = false;
+      for (const side of sides) {
+        const b = border[side];
+        if (!b || !b.style || b.style === "none") {
+          parts.push(`<${side}/>`);
+          keyParts.push("");
+          continue;
+        }
+        hasAny = true;
+        const st = b.style;
+        const argb = normalizeArgb(b.color) || "FF000000";
+        parts.push(`<${side} style="${st}"><color rgb="${argb}"/></${side}>`);
+        keyParts.push(`${st}:${argb}`);
+      }
+      if (!hasAny) return 0;
+      const key = keyParts.join("|");
+      let id = this.borderMap.get(key);
+      if (id === void 0) {
+        id = this.borders.length;
+        this.borders.push(`<border>${parts.join("")}<diagonal/></border>`);
+        this.borderMap.set(key, id);
+      }
+      return id;
+    }
+    registerCellStyle(style, fallbackBold = false, isDefaultHeader = false) {
+      if (!style && !fallbackBold && !isDefaultHeader) return 0;
+      const fontObj = style?.font ? { ...style.font } : null;
+      if (fallbackBold || isDefaultHeader) {
+        if (fontObj) fontObj.bold = true;
+      }
+      const fontId = fontObj ? this.registerFont(fontObj) : fallbackBold || isDefaultHeader ? this.registerFont({ name: "Microsoft YaHei", size: 10, bold: true, color: "FF000000" }) : 0;
+      const fillId = style?.fill ? this.registerFill(style.fill) : isDefaultHeader ? this.registerFill("#EAF7F0") : 0;
+      const borderId = style?.border ? this.registerBorder(style.border) : 0;
+      const numFmtId = style?.numFmt ? this.registerNumFmt(style.numFmt) : 0;
+      const align = style?.alignment || null;
+      const h = align?.horizontal || "";
+      const v = align?.vertical || "";
+      const wrap = Boolean(align?.wrapText);
+      const key = `${numFmtId}|${fontId}|${fillId}|${borderId}|${h}|${v}|${wrap ? 1 : 0}`;
+      let id = this.xfMap.get(key);
+      if (id === void 0) {
+        const attrs = [
+          `numFmtId="${numFmtId}"`,
+          `fontId="${fontId}"`,
+          `fillId="${fillId}"`,
+          `borderId="${borderId}"`,
+          'xfId="0"'
+        ];
+        if (numFmtId > 0) attrs.push('applyNumberFormat="1"');
+        if (fontId > 0) attrs.push('applyFont="1"');
+        if (fillId > 0) attrs.push('applyFill="1"');
+        if (borderId > 0) attrs.push('applyBorder="1"');
+        let alignXml = "";
+        if (h || v || wrap) {
+          attrs.push('applyAlignment="1"');
+          const aAttrs = [];
+          if (h) aAttrs.push(`horizontal="${h}"`);
+          if (v) aAttrs.push(`vertical="${v}"`);
+          if (wrap) aAttrs.push('wrapText="1"');
+          alignXml = `<alignment ${aAttrs.join(" ")}/>`;
+        }
+        id = this.xfs.length;
+        this.xfs.push(alignXml ? `<xf ${attrs.join(" ")}>${alignXml}</xf>` : `<xf ${attrs.join(" ")}/>`);
+        this.xfMap.set(key, id);
+      }
+      return id;
+    }
+    toXml() {
+      const numFmtsXml = this.numFmts.length > 0 ? `<numFmts count="${this.numFmts.length}">${this.numFmts.map((nf) => `<numFmt numFmtId="${nf.id}" formatCode="${escapeXml(nf.code)}"/>`).join("")}</numFmts>` : "";
+      return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' + numFmtsXml + `<fonts count="${this.fonts.length}">${this.fonts.join("")}</fonts><fills count="${this.fills.length}">${this.fills.join("")}</fills><borders count="${this.borders.length}">${this.borders.join("")}</borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="${this.xfs.length}">${this.xfs.join("")}</cellXfs></styleSheet>`;
+    }
+  };
+  function buildXlsx(sheets, options = {}) {
+    const safeSheets = sheets && sheets.length > 0 ? sheets : [{ name: "Sheet1", rows: [[]] }];
+    const sheetNames = makeUniqueSheetNames(safeSheets);
+    const preserveFormulas = Boolean(options.preserveFormulas);
+    const styleRegistry = new StyleRegistry();
+    const sharedStrings = [];
+    const sharedStringIndex = /* @__PURE__ */ new Map();
+    function addSharedString(str) {
+      const key = String(str);
+      let idx = sharedStringIndex.get(key);
+      if (idx === void 0) {
+        idx = sharedStrings.length;
+        sharedStrings.push(key);
+        sharedStringIndex.set(key, idx);
+      }
+      return idx;
+    }
+    const zipEntries = [];
+    const contentTypeOverrides = [
+      '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>',
+      '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>',
+      '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
+    ];
+    const workbookSheetsXml = [];
+    const workbookRelsXml = [
+      '<Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>',
+      '<Relationship Id="rIdSharedStrings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>'
+    ];
+    safeSheets.forEach((sheet, sIdx) => {
+      const sheetNum = sIdx + 1;
+      const sheetName = sheetNames[sIdx];
+      const rows = sheet.rows || [];
+      const merges = (sheet.merges || []).filter(
+        (m) => m && m.endRow >= m.startRow && m.endCol >= m.startCol && (m.endRow > m.startRow || m.endCol > m.startCol)
+      );
+      const hasNativeStyles = Boolean(sheet.hasNativeStyles);
+      const headerRowIdx = !hasNativeStyles && typeof sheet.headerRowIndex === "number" ? sheet.headerRowIndex : -1;
+      const inHorizontalMerge = /* @__PURE__ */ new Set();
+      for (const m of merges) {
+        if (m.endCol > m.startCol) {
+          for (let r = m.startRow; r <= m.endRow; r++) {
+            for (let c = m.startCol; c <= m.endCol; c++) {
+              inHorizontalMerge.add(`${r}:${c}`);
+            }
+          }
+        }
+      }
+      const colWidthsPx = sheet.colWidthsPx || null;
+      const rowHeightsPx = sheet.rowHeightsPx || null;
+      const defaultColWidthPx = sheet.defaultColWidthPx || 0;
+      const defaultRowHeightPx = sheet.defaultRowHeightPx || 0;
+      const hiddenRows = sheet.hiddenRows instanceof Set ? sheet.hiddenRows : new Set(sheet.hiddenRows || []);
+      const hiddenCols = sheet.hiddenCols instanceof Set ? sheet.hiddenCols : new Set(sheet.hiddenCols || []);
+      const autoColWidths = [];
+      let maxColIndex = -1;
+      const rowXmlParts = [];
+      for (let r = 0; r < rows.length; r++) {
+        const row = rows[r];
+        const rowPx = rowHeightsPx?.[r];
+        const isRowHidden = hiddenRows.has(r);
+        const cellXmlParts = [];
+        if (row && row.length > 0) {
+          for (let c = 0; c < row.length; c++) {
+            const rawCell = row[c];
+            if (rawCell === null || rawCell === void 0) continue;
+            const isObj = typeof rawCell === "object";
+            const formula = isObj ? rawCell.formula : null;
+            const val = isObj ? rawCell.value !== void 0 ? rawCell.value : rawCell.text : rawCell;
+            const displayText = isObj && rawCell.text !== void 0 ? rawCell.text : val ?? "";
+            const cellStyle = isObj ? rawCell.style || null : null;
+            const isBold = isObj && Boolean(rawCell.bold);
+            const hasValue = val !== null && val !== void 0 && val !== "" || Boolean(formula);
+            const hasVisualStyle = Boolean(cellStyle && (cellStyle.fill || cellStyle.border));
+            if (!hasValue && !hasVisualStyle) continue;
+            if (c > maxColIndex) maxColIndex = c;
+            let effectiveStyle = cellStyle;
+            if (typeof displayText === "string" && displayText.includes("\n")) {
+              effectiveStyle = {
+                ...cellStyle || {},
+                alignment: { ...cellStyle?.alignment || {}, wrapText: true }
+              };
+            }
+            const styleIdx = styleRegistry.registerCellStyle(
+              effectiveStyle,
+              isBold,
+              r === headerRowIdx && !effectiveStyle
+            );
+            const ref = `${colIndexToLetter(c)}${r + 1}`;
+            const styleAttr = styleIdx > 0 ? ` s="${styleIdx}"` : "";
+            if (hasValue && !inHorizontalMerge.has(`${r}:${c}`)) {
+              const w = estimateDisplayWidth(displayText);
+              if (!autoColWidths[c] || w > autoColWidths[c]) autoColWidths[c] = w;
+            }
+            if (!hasValue) {
+              cellXmlParts.push(`<c r="${ref}"${styleAttr}/>`);
+            } else if (preserveFormulas && formula) {
+              const cleanFormula = String(formula).replace(/^=/, "");
+              const cachedVal = typeof val === "number" && Number.isFinite(val) ? `<v>${val}</v>` : "";
+              cellXmlParts.push(`<c r="${ref}"${styleAttr}><f>${escapeXml(cleanFormula)}</f>${cachedVal}</c>`);
+            } else if (typeof val === "number" && Number.isFinite(val)) {
+              cellXmlParts.push(`<c r="${ref}"${styleAttr}><v>${val}</v></c>`);
+            } else if (typeof val === "boolean") {
+              cellXmlParts.push(`<c r="${ref}" t="b"${styleAttr}><v>${val ? 1 : 0}</v></c>`);
+            } else {
+              const ssi = addSharedString(displayText !== "" ? displayText : val);
+              cellXmlParts.push(`<c r="${ref}" t="s"${styleAttr}><v>${ssi}</v></c>`);
+            }
+          }
+        }
+        if (cellXmlParts.length > 0 || rowPx || isRowHidden) {
+          const rowAttrs = [`r="${r + 1}"`];
+          if (rowPx && rowPx > 0) {
+            rowAttrs.push(`ht="${pxToPt(rowPx)}"`, 'customHeight="1"');
+          }
+          if (isRowHidden) rowAttrs.push('hidden="1"');
+          rowXmlParts.push(`<row ${rowAttrs.join(" ")}>${cellXmlParts.join("")}</row>`);
+        }
+      }
+      const totalCols = Math.max(
+        maxColIndex + 1,
+        Array.isArray(colWidthsPx) ? colWidthsPx.length : 0,
+        autoColWidths.length
+      );
+      let colsXml = "";
+      if (totalCols > 0) {
+        const colDefs = [];
+        for (let c = 0; c < totalCols; c++) {
+          const nativePx = colWidthsPx?.[c];
+          let width;
+          if (nativePx && nativePx > 0) {
+            width = pxToExcelColWidth(nativePx);
+          } else if (defaultColWidthPx > 0 && hasNativeStyles) {
+            width = pxToExcelColWidth(defaultColWidthPx);
+          } else {
+            width = Math.min(48, Math.max(10, (autoColWidths[c] || 8) + 3));
+          }
+          const hiddenAttr = hiddenCols.has(c) ? ' hidden="1"' : "";
+          colDefs.push(`<col min="${c + 1}" max="${c + 1}" width="${width}" customWidth="1"${hiddenAttr}/>`);
+        }
+        colsXml = `<cols>${colDefs.join("")}</cols>`;
+      }
+      const showGridAttr = sheet.showGridLines === false ? ' showGridLines="0"' : "";
+      const tabSelAttr = sIdx === 0 ? ' tabSelected="1"' : "";
+      let paneXml = "";
+      const fr = Number(sheet.frozenRows || 0);
+      const fc = Number(sheet.frozenCols || 0);
+      if (fr > 0 || fc > 0) {
+        const topLeft = `${colIndexToLetter(fc)}${fr + 1}`;
+        const activePane = fr > 0 && fc > 0 ? "bottomRight" : fr > 0 ? "bottomLeft" : "topRight";
+        const xAttr = fc > 0 ? ` xSplit="${fc}"` : "";
+        const yAttr = fr > 0 ? ` ySplit="${fr}"` : "";
+        paneXml = `<pane${xAttr}${yAttr} topLeftCell="${topLeft}" activePane="${activePane}" state="frozen"/>`;
+      }
+      const sheetViewsXml = `<sheetViews><sheetView${tabSelAttr}${showGridAttr} workbookViewId="0">${paneXml}</sheetView></sheetViews>`;
+      const defaultRowPt = defaultRowHeightPx > 0 ? pxToPt(defaultRowHeightPx) : 18;
+      const sheetFormatPrXml = `<sheetFormatPr defaultRowHeight="${defaultRowPt}"/>`;
+      let mergesXml = "";
+      if (merges.length > 0) {
+        const refs = merges.map(
+          (m) => `<mergeCell ref="${colIndexToLetter(m.startCol)}${m.startRow + 1}:${colIndexToLetter(m.endCol)}${m.endRow + 1}"/>`
+        );
+        mergesXml = `<mergeCells count="${refs.length}">${refs.join("")}</mergeCells>`;
+      }
+      const sheetXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' + sheetViewsXml + sheetFormatPrXml + colsXml + `<sheetData>${rowXmlParts.join("")}</sheetData>` + mergesXml + "</worksheet>";
+      zipEntries.push({ name: `xl/worksheets/sheet${sheetNum}.xml`, data: sheetXml });
+      contentTypeOverrides.push(
+        `<Override PartName="/xl/worksheets/sheet${sheetNum}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
+      );
+      workbookSheetsXml.push(
+        `<sheet name="${escapeXml(sheetName)}" sheetId="${sheetNum}" r:id="rIdSheet${sheetNum}"/>`
+      );
+      workbookRelsXml.push(
+        `<Relationship Id="rIdSheet${sheetNum}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${sheetNum}.xml"/>`
+      );
+    });
+    const sharedStringsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${sharedStrings.length}" uniqueCount="${sharedStrings.length}">` + sharedStrings.map((s) => `<si><t xml:space="preserve">${escapeXml(s)}</t></si>`).join("") + "</sst>";
+    const workbookXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${workbookSheetsXml.join("")}</sheets></workbook>`;
+    const workbookRels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + workbookRelsXml.join("") + "</Relationships>";
+    const rootRels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>';
+    const contentTypes = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>' + contentTypeOverrides.join("") + "</Types>";
+    zipEntries.push(
+      { name: "[Content_Types].xml", data: contentTypes },
+      { name: "_rels/.rels", data: rootRels },
+      { name: "xl/workbook.xml", data: workbookXml },
+      { name: "xl/_rels/workbook.xml.rels", data: workbookRels },
+      { name: "xl/styles.xml", data: styleRegistry.toXml() },
+      { name: "xl/sharedStrings.xml", data: sharedStringsXml }
+    );
+    return buildZip(zipEntries);
+  }
+
   // src/adapters/sheet.js
-  function normalizeCell(cell) {
+  function mapBorderStyle(borderEdge, engine = "wecom") {
+    if (!borderEdge) return null;
+    const st = borderEdge.style ?? borderEdge.lineStyle ?? borderEdge.type;
+    const w = Number(borderEdge.width || 1);
+    if (st === null || st === void 0 || st === 0 || st === "none") return null;
+    let styleName = "thin";
+    if (typeof st === "string") {
+      const low = st.toLowerCase();
+      if (["thin", "medium", "thick", "dashed", "dotted", "double", "hair", "dashDot"].includes(low)) {
+        styleName = low;
+      } else if (low === "solid") {
+        styleName = w >= 3 ? "thick" : w >= 2 ? "medium" : "thin";
+      }
+    } else if (typeof st === "number") {
+      if (engine === "qqdocs") {
+        if (st === 1) return null;
+        if (st === 2) styleName = "thin";
+        else if (st === 3) styleName = "medium";
+        else if (st === 4) styleName = "dashed";
+        else if (st === 5) styleName = "dotted";
+        else if (st === 6) styleName = "thick";
+        else if (st === 7) styleName = "double";
+        else styleName = "thin";
+      } else {
+        if (st === 1) styleName = "thick";
+        else if (st === 2) styleName = "medium";
+        else if (st === 3) styleName = w >= 3 ? "thick" : w >= 2 ? "medium" : "thin";
+        else if (st === 4) styleName = "dashed";
+        else if (st === 5) styleName = "dotted";
+        else if (st === 6) styleName = "double";
+        else styleName = "thin";
+      }
+    }
+    const color = normalizeArgb(borderEdge.color) || "FF000000";
+    return { style: styleName, color };
+  }
+  var BUILTIN_NUMFMTS = {
+    1: "0",
+    2: "0.00",
+    3: "#,##0",
+    4: "#,##0.00",
+    9: "0%",
+    10: "0.00%",
+    11: "0.00E+00",
+    14: "yyyy-mm-dd",
+    22: "yyyy-mm-dd hh:mm"
+  };
+  function mapHorizontalAlign(val, engine = "wecom") {
+    if (!val) return "";
+    if (typeof val === "number") {
+      if (engine === "qqdocs") {
+        return val === 2 ? "left" : val === 3 ? "center" : val === 4 ? "right" : "";
+      }
+      return val === 1 ? "left" : val === 2 ? "center" : val === 3 ? "right" : "";
+    }
+    const s = String(val).toLowerCase();
+    if (["left", "center", "right", "justify", "fill"].includes(s)) return s;
+    return "";
+  }
+  function mapVerticalAlign(val) {
+    if (!val) return "";
+    if (typeof val === "number") {
+      return val === 1 ? "top" : val === 2 ? "center" : val === 3 ? "bottom" : "";
+    }
+    const s = String(val).toLowerCase();
+    if (s === "middle" || s === "center") return "center";
+    if (s === "top" || s === "bottom") return s;
+    return "";
+  }
+  function pickNonNull(...vals) {
+    for (const v of vals) {
+      if (v !== null && v !== void 0 && v !== "") return v;
+    }
+    return null;
+  }
+  function extractCellStyle(cell, engine = "wecom") {
+    const uf = cell.userEnteredFormat && typeof cell.userEnteredFormat === "object" ? cell.userEnteredFormat : null;
+    const ef = cell.effectiveFormat && typeof cell.effectiveFormat === "object" ? cell.effectiveFormat : null;
+    const sf = cell.style && typeof cell.style === "object" ? cell.style : cell.s && typeof cell.s === "object" ? cell.s : null;
+    if (!uf && !ef && !sf) return null;
+    const tf1 = uf?.textFormat || sf?.font || null;
+    const tf2 = ef?.textFormat || null;
+    let font = null;
+    if (tf1 || tf2) {
+      const fObj = {
+        name: pickNonNull(tf1?.fontFamily, tf1?.name, tf2?.fontFamily, tf2?.name) || void 0,
+        size: Number(pickNonNull(tf1?.fontSize, tf1?.sz, tf1?.size, tf2?.fontSize, tf2?.sz, tf2?.size) || 0) || void 0,
+        bold: Boolean(tf1?.bold ?? tf1?.b ?? tf2?.bold),
+        italic: Boolean(tf1?.italic ?? tf1?.i ?? tf2?.italic),
+        underline: Boolean(tf1?.underline ?? tf1?.u ?? tf2?.underline),
+        strike: Boolean(tf1?.strikethrough ?? tf1?.strike ?? tf2?.strikethrough),
+        color: normalizeArgb(pickNonNull(tf1?.color, tf1?.foregroundColor, tf2?.color)) || void 0
+      };
+      if (fObj.name || fObj.size || fObj.bold || fObj.italic || fObj.underline || fObj.strike || fObj.color) {
+        font = fObj;
+      }
+    }
+    let sfFillColor = null;
+    if (sf?.fill) {
+      const pf = sf.fill.patternFill;
+      if (pf) {
+        if (pf.patternType !== 1 && pf.patternType !== "none") {
+          sfFillColor = pf.fgColor || pf.color || null;
+        }
+      } else {
+        sfFillColor = sf.fill.fgColor || sf.fill.color || null;
+      }
+    }
+    const fill = normalizeArgb(pickNonNull(uf?.backgroundColor, sfFillColor, sf?.bgColor, ef?.backgroundColor));
+    const b1 = uf?.borders || sf?.border || null;
+    const b2 = ef?.borders || null;
+    let border = null;
+    if (b1 || b2) {
+      const top = mapBorderStyle(b1?.top || b2?.top, engine);
+      const bottom = mapBorderStyle(b1?.bottom || b2?.bottom, engine);
+      const left = mapBorderStyle(b1?.left || b2?.left, engine);
+      const right = mapBorderStyle(b1?.right || b2?.right, engine);
+      if (top || bottom || left || right) {
+        border = { top, bottom, left, right };
+      }
+    }
+    const h = mapHorizontalAlign(
+      pickNonNull(uf?.horizontalAlign, uf?.horizontalAlignment, sf?.alignment?.horizontal, ef?.horizontalAlign),
+      engine
+    );
+    const v = mapVerticalAlign(
+      pickNonNull(uf?.verticalAlign, uf?.verticalAlignment, sf?.alignment?.vertical, ef?.verticalAlign)
+    );
+    const wrapRaw = pickNonNull(uf?.wrapStrategy, sf?.wrapText, sf?.alignment?.wrapText, ef?.wrapStrategy);
+    const wrapText = wrapRaw === true || wrapRaw === "normal" || wrapRaw === "wrap" || wrapRaw === "WRAP" || wrapRaw === 2;
+    const alignment = h || v || wrapText ? { horizontal: h, vertical: v, wrapText } : null;
+    const resolveNumFmt = (nf) => {
+      if (!nf) return "";
+      if (typeof nf === "string") return nf.toLowerCase() === "general" ? "" : nf;
+      if (typeof nf === "object") {
+        const pat = nf._pattern || nf.pattern || nf.formatCode || nf.code || "";
+        if (pat && pat.toLowerCase() !== "general") return pat;
+        const nid = nf._id ?? nf.numFmtId;
+        if (nid != null && BUILTIN_NUMFMTS[nid]) return BUILTIN_NUMFMTS[nid];
+      }
+      return "";
+    };
+    const numFmt = resolveNumFmt(uf?.numberFormat) || resolveNumFmt(sf?.numberFormat) || resolveNumFmt(sf?.numFmt) || resolveNumFmt(ef?.numberFormat) || "";
+    if (!font && !fill && !border && !alignment && !numFmt) return null;
+    return { font, fill, border, alignment, numFmt };
+  }
+  function normalizeCell(cell, engine = "wecom") {
     if (cell === null || cell === void 0) return null;
     if (typeof cell !== "object") {
       return { value: cell, text: String(cell) };
@@ -1025,19 +1936,22 @@
     let displayText = "";
     let formula = null;
     let hyperlink = null;
-    let bold = false;
     if (typeof cell.formula === "string" && cell.formula) {
       formula = cell.formula;
     } else if (cell.f && typeof cell.f === "string") {
       formula = cell.f;
+    } else if (typeof cell.editValue === "string" && cell.editValue.startsWith("=")) {
+      formula = cell.editValue;
     } else if (typeof cell.getFormula === "function") {
       try {
         formula = cell.getFormula() || null;
       } catch (_) {
       }
     }
+    let effectiveType = null;
     if (cell.effectiveValue && typeof cell.effectiveValue === "object") {
       const ev = cell.effectiveValue;
+      effectiveType = ev.type;
       if (ev.value !== void 0 && ev.value !== null) rawVal = ev.value;
       else if (ev.numberValue !== void 0) rawVal = ev.numberValue;
       else if (ev.stringValue !== void 0) rawVal = ev.stringValue;
@@ -1077,7 +1991,7 @@
     if (rawVal === null || rawVal === void 0) {
       rawVal = displayText !== "" ? displayText : null;
     }
-    if (typeof rawVal === "string" && rawVal !== "" && /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(rawVal) && rawVal.length <= 15) {
+    if (typeof rawVal === "string" && rawVal !== "" && (effectiveType === 0 || /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(rawVal)) && rawVal.length <= 16) {
       const num = Number(rawVal);
       if (Number.isFinite(num)) rawVal = num;
     }
@@ -1088,18 +2002,20 @@
     } else if (cell.link) {
       hyperlink = typeof cell.link === "string" ? cell.link : cell.link.url || null;
     }
-    bold = Boolean(
-      cell.userEnteredFormat?.textFormat?.bold || cell.effectiveFormat?.textFormat?.bold || cell.style?.font?.bold || cell.s?.b
-    );
-    if ((rawVal === null || rawVal === void 0 || rawVal === "") && !displayText && !formula) {
+    const style = extractCellStyle(cell, engine);
+    const bold = Boolean(style?.font?.bold);
+    const hasValue = rawVal !== null && rawVal !== void 0 && rawVal !== "" || Boolean(displayText) || Boolean(formula);
+    const hasVisual = Boolean(style && (style.fill || style.border));
+    if (!hasValue && !hasVisual) {
       return null;
     }
     return {
-      value: rawVal,
-      text: String(displayText ?? ""),
+      value: hasValue ? rawVal : null,
+      text: hasValue ? String(displayText ?? "") : "",
       formula,
       hyperlink,
-      bold
+      bold,
+      style
     };
   }
   function trimGrid(rows) {
@@ -1132,6 +2048,8 @@
     const id = sheet.getSheetId?.() || sheet.id || "sheet";
     const name = sheet.getName?.() || sheet.getTitle?.() || sheet.name || "工作表";
     const data = sheet.getData?.() || sheet.data;
+    const props = sheet.getProperties?.() || sheet.properties || {};
+    const gp = props.gridProperties || {};
     const rows = [];
     if (data && Array.isArray(data.rowData)) {
       const startRow = data.startRow || 0;
@@ -1146,6 +2064,24 @@
           if (norm) rows[targetRow][startCol + c] = norm;
         }
       }
+    }
+    const rowHeightsPx = [];
+    const hiddenRows = /* @__PURE__ */ new Set();
+    if (Array.isArray(data?.rowMetadata)) {
+      data.rowMetadata.forEach((rm, idx) => {
+        if (!rm) return;
+        if (rm.pixelSize > 0) rowHeightsPx[idx] = rm.pixelSize;
+        if (rm.hiddenByUser || rm.hiddenByFilter) hiddenRows.add(idx);
+      });
+    }
+    const colWidthsPx = [];
+    const hiddenCols = /* @__PURE__ */ new Set();
+    if (Array.isArray(data?.columnMetadata)) {
+      data.columnMetadata.forEach((cm, idx) => {
+        if (!cm) return;
+        if (cm.pixelSize > 0) colWidthsPx[idx] = cm.pixelSize;
+        if (cm.hiddenByUser || cm.hiddenByFilter) hiddenCols.add(idx);
+      });
     }
     const rawMerges = sheet.getMerges?.() || sheet.merges || [];
     const merges = rawMerges.map((m) => ({
@@ -1167,59 +2103,45 @@
     } catch (_) {
     }
     const trimmedRows = trimGrid(rows);
-    return { id, name, rows: trimmedRows, merges, images, headerRowIndex: trimmedRows.length > 0 ? 0 : -1 };
+    return {
+      id,
+      name,
+      rows: trimmedRows,
+      merges,
+      images,
+      hasNativeStyles: true,
+      headerRowIndex: -1,
+      colWidthsPx,
+      rowHeightsPx,
+      defaultColWidthPx: sheet._standardWidth || 107,
+      defaultRowHeightPx: sheet._standardHeight || 24,
+      hiddenRows,
+      hiddenCols,
+      frozenRows: gp.frozenRowCount || 0,
+      frozenCols: gp.frozenColCount || 0,
+      showGridLines: gp.hideGridlines !== true
+    };
   }
-  function readQQDocsWorkbookSheet(sheet) {
+  function readQQDocsWorkbookSheet(sheet, wb) {
     const id = sheet.getSheetId?.() || sheet.id || "sheet";
     const name = sheet.getSheetName?.() || sheet.getName?.() || sheet.name || "工作表";
     const rows = [];
     const rowCount = Math.min(sheet.getRowCount?.() || 0, 5e4);
     const colCount = Math.min(sheet.getColCount?.() || 0, 500);
     const hasPosGetter = typeof sheet.getCellDataAtPosition === "function";
-    let extractedFromGrid = false;
-    try {
-      const grid = sheet.cellDataGrid;
-      if (grid) {
-        const rowMap = grid.rowMap || grid._rowMap || grid.rows || grid.data || grid._data;
-        if (rowMap instanceof Map) {
-          for (const [rIdx, rObj] of rowMap.entries()) {
-            const rNum = Number(rIdx);
-            if (!Number.isInteger(rNum) || rNum < 0) continue;
-            const cells = rObj?.cells || rObj?.cellMap || rObj?.values || rObj;
-            if (cells instanceof Map) {
-              for (const [cIdx, cell] of cells.entries()) {
-                const norm = normalizeCell(cell);
-                if (norm) {
-                  if (!rows[rNum]) rows[rNum] = [];
-                  rows[rNum][Number(cIdx)] = norm;
-                }
-              }
-              extractedFromGrid = true;
-            } else if (Array.isArray(cells)) {
-              for (let c = 0; c < cells.length; c++) {
-                const norm = normalizeCell(cells[c]);
-                if (norm) {
-                  if (!rows[rNum]) rows[rNum] = [];
-                  rows[rNum][c] = norm;
-                }
-              }
-              extractedFromGrid = true;
-            }
-          }
-        }
-      }
-    } catch (_) {
-    }
-    if (!extractedFromGrid && (hasPosGetter || typeof sheet.cellDataGrid?.get === "function") && rowCount > 0 && colCount > 0) {
-      const used = sheet.cellDataGrid?.usedRange;
-      const hwRow = used?.endRow ?? used?.endRowIndex ?? sheet.highWaterMark?.row ?? sheet.highWaterMark?.maxRow;
-      const hwCol = used?.endCol ?? used?.endColIndex ?? sheet.highWaterMark?.col ?? sheet.highWaterMark?.maxCol;
-      const startR = Math.max(0, used?.startRow ?? used?.startRowIndex ?? 0);
-      const startC = Math.max(0, used?.startCol ?? used?.startColIndex ?? 0);
-      const maxR = Math.min(rowCount, hwRow != null ? hwRow + 2 : Math.min(rowCount, 5e3));
-      const maxC = Math.min(colCount, hwCol != null ? hwCol + 2 : Math.min(colCount, 200));
+    const hasGridGet = typeof sheet.cellDataGrid?.get === "function";
+    const defaultXfs = wb?.getDefaultXfs?.() || null;
+    const used = sheet.cellDataGrid?.usedRange;
+    const hwRow = used?.endRow ?? used?.endRowIndex ?? sheet.highWaterMark?.row ?? sheet.highWaterMark?.maxRow;
+    const hwCol = used?.endCol ?? used?.endColIndex ?? sheet.highWaterMark?.col ?? sheet.highWaterMark?.maxCol;
+    const startR = Math.max(0, used?.startRow ?? used?.startRowIndex ?? 0);
+    const startC = Math.max(0, used?.startCol ?? used?.startColIndex ?? 0);
+    const maxR = Math.min(rowCount, hwRow != null ? hwRow + 2 : Math.min(rowCount, 5e3));
+    const maxC = Math.min(colCount, hwCol != null ? hwCol + 2 : Math.min(colCount, 200));
+    let hasAnyStyle = false;
+    if ((hasPosGetter || hasGridGet) && rowCount > 0 && colCount > 0) {
       for (let r = startR; r < maxR; r++) {
-        if (typeof sheet.isRowEmpty === "function") {
+        if (!used && typeof sheet.isRowEmpty === "function") {
           try {
             if (sheet.isRowEmpty(r)) continue;
           } catch (_) {
@@ -1232,12 +2154,36 @@
           } catch (_) {
           }
           if (!cell) continue;
-          const norm = normalizeCell(cell);
+          const norm = normalizeCell(cell, "qqdocs");
           if (norm) {
+            if (norm.style) hasAnyStyle = true;
             if (!rows[r]) rows[r] = [];
             rows[r][c] = norm;
           }
         }
+      }
+    }
+    const rowHeightsPx = [];
+    const colWidthsPx = [];
+    const hiddenRows = /* @__PURE__ */ new Set();
+    const hiddenCols = /* @__PURE__ */ new Set();
+    const defaultRowPx = sheet.getDefaultRowHeight?.() || 24;
+    const defaultColPx = sheet.getDefaultColWidth?.() || 100;
+    for (let r = 0; r < rows.length; r++) {
+      try {
+        const h = sheet.getRowHeight?.(r);
+        if (h > 0 && h !== defaultRowPx) rowHeightsPx[r] = h;
+        if (sheet.isRowHidden?.(r)) hiddenRows.add(r);
+      } catch (_) {
+      }
+    }
+    const maxColFound = rows.reduce((acc, r) => Math.max(acc, r ? r.length : 0), 0);
+    for (let c = 0; c < maxColFound; c++) {
+      try {
+        const w = sheet.getColWidth?.(c);
+        if (w > 0) colWidthsPx[c] = w;
+        if (sheet.isColHidden?.(c)) hiddenCols.add(c);
+      } catch (_) {
       }
     }
     const merges = [];
@@ -1266,7 +2212,24 @@
     } catch (_) {
     }
     const trimmedRows = trimGrid(rows);
-    return { id, name, rows: trimmedRows, merges, images: [], headerRowIndex: trimmedRows.length > 0 ? 0 : -1 };
+    return {
+      id,
+      name,
+      rows: trimmedRows,
+      merges,
+      images: [],
+      hasNativeStyles: hasAnyStyle || Boolean(defaultXfs),
+      headerRowIndex: !hasAnyStyle && trimmedRows.length > 0 ? 0 : -1,
+      colWidthsPx,
+      rowHeightsPx,
+      defaultColWidthPx: defaultColPx,
+      defaultRowHeightPx: defaultRowPx,
+      hiddenRows,
+      hiddenCols,
+      frozenRows: sheet.getFrozenRowCount?.() || 0,
+      frozenCols: sheet.getFrozenColCount?.() || 0,
+      showGridLines: sheet.getShowGridLines ? sheet.getShowGridLines() !== false : true
+    };
   }
   async function ensureWeComSheetLoaded(app, sheet, onProgress) {
     if (sheet.isLoaded) return;
@@ -1348,7 +2311,7 @@
       log(`检测到腾讯文档新版表格引擎，共 ${allSheets.length} 张工作表，本次导出 ${targetSheets.length} 张`);
       for (const s of targetSheets) {
         await ensureQQDocsSheetLoaded(app, s, onProgress);
-        extractedSheets.push(readQQDocsWorkbookSheet(s));
+        extractedSheets.push(readQQDocsWorkbookSheet(s, wb));
       }
       return {
         kind: "spreadsheet",
@@ -1960,10 +2923,74 @@
     }
     return null;
   }
+  var WECOM_REPLY_TYPE_MAP = {
+    1: "文本题",
+    2: "单选题",
+    3: "多选题",
+    4: "地理位置",
+    5: "图片上传",
+    6: "文件上传",
+    9: "日期",
+    10: "时间",
+    11: "下拉选择",
+    14: "数字",
+    15: "手机号",
+    16: "邮箱"
+  };
+  function extractWeComFormFromDva(win) {
+    const st = win.dvaApp?._store?.getState?.();
+    if (!st || typeof st !== "object") return null;
+    const candidates = [st.create?.form, st.fill?.form, st.create?.form?.sourceForm];
+    for (const form of candidates) {
+      const items = form?.question?.items;
+      if (Array.isArray(items) && items.length > 0) {
+        return {
+          title: form.title || "",
+          desc: form.note || "",
+          raw: form,
+          questions: items.map((it) => ({
+            title: it.title || "",
+            type: WECOM_REPLY_TYPE_MAP[it.reply_type] || `题型${it.reply_type || ""}`,
+            required: Boolean(it.must_reply),
+            note: it.note || "",
+            options: (it.option_item || []).map((o) => o?.value || o?.text || "").filter(Boolean)
+          }))
+        };
+      }
+    }
+    return null;
+  }
   async function extractForm({ onProgress } = {}) {
     const win = getPageWindow();
     const params = extractDocParams();
     onProgress?.("正在解析收集表结构...");
+    const wecomForm = extractWeComFormFromDva(win);
+    if (wecomForm) {
+      log(`从企业微信 dvaApp 提取到 ${wecomForm.questions.length} 道收集表题目`);
+      const blocks2 = [];
+      if (wecomForm.desc) blocks2.push({ type: "blockquote", spans: [{ text: wecomForm.desc }] });
+      wecomForm.questions.forEach((q, idx) => {
+        const req = q.required ? "（必填）" : "";
+        blocks2.push({
+          type: "heading",
+          level: 3,
+          spans: [{ text: `${idx + 1}. ${q.title} [${q.type}]${req}` }]
+        });
+        if (q.note) blocks2.push({ type: "paragraph", spans: [{ text: q.note }] });
+        for (const opt of q.options) {
+          blocks2.push({ type: "list_item", ordered: false, indent: 0, spans: [{ text: opt }] });
+        }
+      });
+      return {
+        kind: "document",
+        title: wecomForm.title || params.title,
+        creator: params.creator,
+        sourceType: "form",
+        blocks: blocks2,
+        images: [],
+        rawData: wecomForm.raw
+      };
+    }
     const formInfo = win.preData?.formInfo || win.tempData?.formInfo || win.preData?.editFormInfo || null;
     const blocks = [];
     const rawQuestions = findQuestionsArray(formInfo) || [];
@@ -2167,13 +3194,15 @@
   // src/adapters/index.js
   var FORMAT_OPTIONS_BY_TYPE = {
     [DOC_TYPES.DOC]: [
-      { id: "md", label: "Markdown (.md)", desc: "保留标题、表格、代码块与图片链接", badge: "推荐" },
+      { id: "docx", label: "Word 文档 (.docx)", desc: "原生 Word 格式，完整保留标题、列表、表格与内嵌图片", badge: "原生" },
+      { id: "md", label: "Markdown (.md)", desc: "保留标题、表格、代码块与图片链接", badge: "常用" },
       { id: "zip", label: "离线图文包 (.zip)", desc: "Markdown + 本地图片文件夹，离线可用" },
       { id: "html", label: "网页文件 (.html)", desc: "内置清爽排版样式，可直接打印为 PDF" },
       { id: "txt", label: "纯文本 (.txt)", desc: "去除格式符号的纯净正文" }
     ],
     [DOC_TYPES.SMARTCANVAS]: [
       { id: "md", label: "Markdown (.md)", desc: "保留块结构、列表与图片链接", badge: "推荐" },
+      { id: "docx", label: "Word 文档 (.docx)", desc: "转换为原生 Word 文档，保留标题与表格" },
       { id: "zip", label: "离线图文包 (.zip)", desc: "Markdown + 本地图片打包" },
       { id: "html", label: "网页文件 (.html)", desc: "内置排版样式，方便归档与打印" },
       { id: "txt", label: "纯文本 (.txt)", desc: "纯净文字内容" }
@@ -2215,6 +3244,7 @@
     ],
     [DOC_TYPES.FORM]: [
       { id: "md", label: "Markdown 问卷 (.md)", desc: "整理标题、说明与每道题及选项", badge: "推荐" },
+      { id: "docx", label: "Word 问卷 (.docx)", desc: "导出原生 Word 问卷，方便打印分发" },
       { id: "html", label: "网页问卷 (.html)", desc: "清爽排版，便于打印存档" },
       { id: "json", label: "JSON 配置 (.json)", desc: "收集表原始结构数据" }
     ],
@@ -2225,11 +3255,13 @@
     ],
     [DOC_TYPES.MARKDOWN]: [
       { id: "md", label: "原始 Markdown (.md)", desc: "无损直出原始 Markdown 源码", badge: "推荐" },
+      { id: "docx", label: "Word 文档 (.docx)", desc: "转换为原生 Word 文档" },
       { id: "zip", label: "离线图文包 (.zip)", desc: "Markdown + 本地图片打包" },
       { id: "html", label: "网页文件 (.html)", desc: "渲染为可阅读 HTML 文档" }
     ],
     [DOC_TYPES.RESUME]: [
-      { id: "md", label: "Markdown (.md)", desc: "结构化简历文本", badge: "推荐" },
+      { id: "docx", label: "Word 简历 (.docx)", desc: "原生 Word 文档，方便二次编辑与打印", badge: "原生" },
+      { id: "md", label: "Markdown (.md)", desc: "结构化简历文本" },
       { id: "html", label: "网页简历 (.html)", desc: "内置排版样式，可直接打印 PDF" },
       { id: "json", label: "JSON 数据 (.json)", desc: "原始简历数据" }
     ],
@@ -2383,111 +3415,237 @@
     }
   }
 
-  // src/core/zip.js
-  var CRC_TABLE = (() => {
-    const table = new Uint32Array(256);
-    for (let i = 0; i < 256; i++) {
-      let c = i;
-      for (let j = 0; j < 8; j++) {
-        c = c & 1 ? 3988292384 ^ c >>> 1 : c >>> 1;
+  // src/core/docx.js
+  function cleanHexColor(color) {
+    if (!color) return "";
+    const m = String(color).trim().match(/^#?([0-9a-fA-F]{6})$/);
+    if (m) return m[1].toUpperCase();
+    const m8 = String(color).trim().match(/^#?[0-9a-fA-F]{2}([0-9a-fA-F]{6})$/);
+    return m8 ? m8[1].toUpperCase() : "";
+  }
+  function buildRunXml(span, rels) {
+    const text = String(span?.text ?? "");
+    if (!text) return "";
+    const rPr = [];
+    if (span.bold) rPr.push("<w:b/>");
+    if (span.italic) rPr.push("<w:i/>");
+    if (span.underline) rPr.push('<w:u w:val="single"/>');
+    if (span.strike) rPr.push("<w:strike/>");
+    if (span.code) {
+      rPr.push('<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/>');
+      rPr.push('<w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/>');
+    }
+    const colorHex = cleanHexColor(span.color);
+    if (colorHex) {
+      rPr.push(`<w:color w:val="${colorHex}"/>`);
+    } else if (span.link) {
+      rPr.push('<w:color w:val="0563C1"/><w:u w:val="single"/>');
+    }
+    if (span.size && Number(span.size) > 0) {
+      const halfPts = Math.round(Number(span.size) * 2);
+      rPr.push(`<w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/>`);
+    }
+    const rPrXml = rPr.length > 0 ? `<w:rPr>${rPr.join("")}</w:rPr>` : "";
+    const lines = text.split(/\r?\n/);
+    const inner = lines.map((ln, idx) => `${idx > 0 ? "<w:br/>" : ""}<w:t xml:space="preserve">${escapeXml(ln)}</w:t>`).join("");
+    const runXml = `<w:r>${rPrXml}${inner}</w:r>`;
+    if (span.link && /^https?:\/\//i.test(span.link)) {
+      const rId = `rIdLink${rels.length + 1}`;
+      rels.push({
+        id: rId,
+        type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
+        target: span.link,
+        external: true
+      });
+      return `<w:hyperlink r:id="${rId}">${runXml}</w:hyperlink>`;
+    }
+    return runXml;
+  }
+  function buildParagraphXml(spans, rels, pPrInner = "") {
+    const runs = (spans || []).map((s) => buildRunXml(s, rels)).join("");
+    const pPr = pPrInner ? `<w:pPr>${pPrInner}</w:pPr>` : "";
+    return `<w:p>${pPr}${runs}</w:p>`;
+  }
+  function buildTableXml(rows, rels) {
+    if (!rows || rows.length === 0) return "";
+    const maxCols = Math.max(...rows.map((r) => Array.isArray(r) ? r.length : 0));
+    if (maxCols === 0) return "";
+    const colWidthTwips = Math.max(900, Math.floor(9e3 / maxCols));
+    const tblGrid = `<w:tblGrid>${new Array(maxCols).fill(`<w:gridCol w:w="${colWidthTwips}"/>`).join("")}</w:tblGrid>`;
+    const tblPr = '<w:tblPr><w:tblW w:w="9000" w:type="dxa"/><w:tblBorders><w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/><w:left w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/><w:bottom w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/><w:right w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/><w:insideH w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/><w:insideV w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/></w:tblBorders><w:tblCellMar><w:top w:w="80" w:type="dxa"/><w:left w:w="120" w:type="dxa"/><w:bottom w:w="80" w:type="dxa"/><w:right w:w="120" w:type="dxa"/></w:tblCellMar></w:tblPr>';
+    const trParts = rows.map((row, rIdx) => {
+      const isHeader = rIdx === 0;
+      const cells = [];
+      for (let c = 0; c < maxCols; c++) {
+        const val = String(row?.[c] ?? "");
+        const shd = isHeader ? '<w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/>' : "";
+        const tcPr = `<w:tcPr><w:tcW w:w="${colWidthTwips}" w:type="dxa"/>${shd}</w:tcPr>`;
+        const pXml = buildParagraphXml([{ text: val, bold: isHeader }], rels, '<w:spacing w:before="40" w:after="40"/>');
+        cells.push(`<w:tc>${tcPr}${pXml}</w:tc>`);
       }
-      table[i] = c >>> 0;
-    }
-    return table;
-  })();
-  function crc32(bytes) {
-    let crc = 4294967295;
-    for (let i = 0; i < bytes.length; i++) {
-      crc = CRC_TABLE[(crc ^ bytes[i]) & 255] ^ crc >>> 8;
-    }
-    return (crc ^ 4294967295) >>> 0;
+      return `<w:tr>${isHeader ? "<w:trPr><w:tblHeader/></w:trPr>" : ""}${cells.join("")}</w:tr>`;
+    });
+    return `<w:tbl>${tblPr}${tblGrid}${trParts.join("")}</w:tbl><w:p><w:pPr><w:spacing w:after="120"/></w:pPr></w:p>`;
   }
-  var textEncoder = new TextEncoder();
-  function toUint8Array(data) {
-    if (data instanceof Uint8Array) return data;
-    if (data instanceof ArrayBuffer) return new Uint8Array(data);
-    return textEncoder.encode(String(data ?? ""));
+  function buildImageParagraphXml(imgId, widthPx, heightPx, altText) {
+    const maxWidthEmu = 56e5;
+    const rawW = (widthPx || 600) * 9525;
+    const rawH = (heightPx || 360) * 9525;
+    const scale = rawW > maxWidthEmu ? maxWidthEmu / rawW : 1;
+    const cx = Math.round(rawW * scale);
+    const cy = Math.round(rawH * scale);
+    const name = escapeXml(altText || "image");
+    return `<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="120" w:after="120"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"><wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${imgId.num}" name="${name}"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:nvPicPr><pic:cNvPr id="${imgId.num}" name="${name}"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="${imgId.rId}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`;
   }
-  function getDosDateTime(date = /* @__PURE__ */ new Date()) {
-    const year = Math.max(1980, date.getFullYear()) - 1980;
-    const dosTime = (date.getHours() & 31) << 11 | (date.getMinutes() & 63) << 5 | date.getSeconds() >> 1 & 31;
-    const dosDate = (year & 127) << 9 | (date.getMonth() + 1 & 15) << 5 | date.getDate() & 31;
-    return { dosTime, dosDate };
-  }
-  function buildZip(entries) {
-    const { dosTime, dosDate } = getDosDateTime();
-    const localParts = [];
-    const centralParts = [];
-    let offset = 0;
-    for (const entry of entries) {
-      const cleanName = String(entry.name || "file").replace(/^\/+/, "");
-      const nameBytes = textEncoder.encode(cleanName);
-      const dataBytes = toUint8Array(entry.data);
-      const checksum = crc32(dataBytes);
-      const size = dataBytes.length;
-      const localHeader = new Uint8Array(30 + nameBytes.length);
-      const lv = new DataView(localHeader.buffer);
-      lv.setUint32(0, 67324752, true);
-      lv.setUint16(4, 20, true);
-      lv.setUint16(6, 2048, true);
-      lv.setUint16(8, 0, true);
-      lv.setUint16(10, dosTime, true);
-      lv.setUint16(12, dosDate, true);
-      lv.setUint32(14, checksum, true);
-      lv.setUint32(18, size, true);
-      lv.setUint32(22, size, true);
-      lv.setUint16(26, nameBytes.length, true);
-      lv.setUint16(28, 0, true);
-      localHeader.set(nameBytes, 30);
-      localParts.push(localHeader, dataBytes);
-      const centralHeader = new Uint8Array(46 + nameBytes.length);
-      const cv = new DataView(centralHeader.buffer);
-      cv.setUint32(0, 33639248, true);
-      cv.setUint16(4, 20, true);
-      cv.setUint16(6, 20, true);
-      cv.setUint16(8, 2048, true);
-      cv.setUint16(10, 0, true);
-      cv.setUint16(12, dosTime, true);
-      cv.setUint16(14, dosDate, true);
-      cv.setUint32(16, checksum, true);
-      cv.setUint32(20, size, true);
-      cv.setUint32(24, size, true);
-      cv.setUint16(28, nameBytes.length, true);
-      cv.setUint16(30, 0, true);
-      cv.setUint16(32, 0, true);
-      cv.setUint16(34, 0, true);
-      cv.setUint16(36, 0, true);
-      cv.setUint32(38, 0, true);
-      cv.setUint32(42, offset, true);
-      centralHeader.set(nameBytes, 46);
-      centralParts.push(centralHeader);
-      offset += localHeader.length + dataBytes.length;
+  function buildDocx(ir, options = {}) {
+    const rels = [
+      {
+        id: "rIdStyles",
+        type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles",
+        target: "styles.xml",
+        external: false
+      }
+    ];
+    const mediaEntries = [];
+    const mediaExts = /* @__PURE__ */ new Set();
+    const bodyParts = [];
+    bodyParts.push(
+      buildParagraphXml(
+        [{ text: ir.title || "未命名文档", bold: true, size: 22, color: "1F2329" }],
+        rels,
+        '<w:spacing w:before="0" w:after="160"/>'
+      )
+    );
+    if (options.includeFrontMeta !== false) {
+      const metaText = `导出自腾讯文档 · 作者：${ir.creator || "未知"} · 导出时间：${(/* @__PURE__ */ new Date()).toLocaleString("zh-CN")}`;
+      bodyParts.push(
+        buildParagraphXml(
+          [{ text: metaText, size: 9, color: "646A73" }],
+          rels,
+          '<w:pBdr><w:bottom w:val="single" w:sz="4" w:space="6" w:color="E5E6EB"/></w:pBdr><w:spacing w:after="240"/>'
+        )
+      );
     }
-    let centralSize = 0;
-    for (const part of centralParts) centralSize += part.length;
-    const eocd = new Uint8Array(22);
-    const ev = new DataView(eocd.buffer);
-    ev.setUint32(0, 101010256, true);
-    ev.setUint16(4, 0, true);
-    ev.setUint16(6, 0, true);
-    ev.setUint16(8, entries.length, true);
-    ev.setUint16(10, entries.length, true);
-    ev.setUint32(12, centralSize, true);
-    ev.setUint32(16, offset, true);
-    ev.setUint16(20, 0, true);
-    const totalSize = offset + centralSize + eocd.length;
-    const output = new Uint8Array(totalSize);
-    let cursor = 0;
-    for (const part of localParts) {
-      output.set(part, cursor);
-      cursor += part.length;
+    let orderedCounter = 0;
+    let imgCounter = 0;
+    for (const blk of ir.blocks || []) {
+      if (blk.type !== "list_item" || !blk.ordered) orderedCounter = 0;
+      switch (blk.type) {
+        case "heading": {
+          const lvl = Math.min(6, Math.max(1, blk.level || 2));
+          const sizes = { 1: 18, 2: 15, 3: 13, 4: 12, 5: 11, 6: 10.5 };
+          const spans = (blk.spans || []).map((s) => ({ ...s, bold: true, size: sizes[lvl] }));
+          bodyParts.push(
+            buildParagraphXml(
+              spans,
+              rels,
+              `<w:pStyle w:val="Heading${lvl}"/><w:spacing w:before="220" w:after="100"/>`
+            )
+          );
+          break;
+        }
+        case "paragraph": {
+          bodyParts.push(buildParagraphXml(blk.spans, rels, '<w:spacing w:before="40" w:after="120" w:line="320" w:lineRule="auto"/>'));
+          break;
+        }
+        case "list_item": {
+          const indentTwips = 360 + Math.max(0, blk.indent || 0) * 360;
+          let prefix = "• ";
+          if (typeof blk.checked === "boolean") prefix = blk.checked ? "☑ " : "☐ ";
+          else if (blk.ordered) {
+            orderedCounter = blk.index || orderedCounter + 1;
+            prefix = `${orderedCounter}. `;
+          }
+          const spans = [{ text: prefix }, ...blk.spans || []];
+          bodyParts.push(
+            buildParagraphXml(
+              spans,
+              rels,
+              `<w:ind w:left="${indentTwips}" w:hanging="240"/><w:spacing w:before="30" w:after="70" w:line="300" w:lineRule="auto"/>`
+            )
+          );
+          break;
+        }
+        case "blockquote":
+        case "callout": {
+          const spans = blk.spans || [{ text: blk.text || "" }];
+          bodyParts.push(
+            buildParagraphXml(
+              spans,
+              rels,
+              '<w:pBdr><w:left w:val="single" w:sz="18" w:space="10" w:color="07C160"/></w:pBdr><w:shd w:val="clear" w:color="auto" w:fill="F6F8FA"/><w:ind w:left="240" w:right="160"/><w:spacing w:before="100" w:after="120"/>'
+            )
+          );
+          break;
+        }
+        case "code": {
+          bodyParts.push(
+            buildParagraphXml(
+              [{ text: blk.code || "", code: true, size: 9.5 }],
+              rels,
+              '<w:shd w:val="clear" w:color="auto" w:fill="F6F8FA"/><w:pBdr><w:top w:val="single" w:sz="4" w:space="6" w:color="E2E8F0"/><w:bottom w:val="single" w:sz="4" w:space="6" w:color="E2E8F0"/><w:left w:val="single" w:sz="4" w:space="8" w:color="E2E8F0"/><w:right w:val="single" w:sz="4" w:space="8" w:color="E2E8F0"/></w:pBdr><w:spacing w:before="100" w:after="140" w:line="260" w:lineRule="auto"/>'
+            )
+          );
+          break;
+        }
+        case "table": {
+          bodyParts.push(buildTableXml(blk.rows, rels));
+          break;
+        }
+        case "divider": {
+          bodyParts.push(
+            '<w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="D0D7DE"/></w:pBdr><w:spacing w:before="120" w:after="120"/></w:pPr></w:p>'
+          );
+          break;
+        }
+        case "image": {
+          const embedded = options.embeddedImages?.get(blk.url);
+          if (embedded && embedded.bytes?.length > 0 && ["png", "jpg", "jpeg", "gif", "bmp"].includes(embedded.ext)) {
+            imgCounter++;
+            const ext = embedded.ext === "jpg" ? "jpeg" : embedded.ext;
+            const fileName = `image${imgCounter}.${ext}`;
+            const rId = `rIdImg${imgCounter}`;
+            mediaExts.add(ext);
+            mediaEntries.push({ name: `word/media/${fileName}`, data: embedded.bytes });
+            rels.push({
+              id: rId,
+              type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
+              target: `media/${fileName}`,
+              external: false
+            });
+            bodyParts.push(
+              buildImageParagraphXml({ num: imgCounter, rId }, blk.width || embedded.width, blk.height || embedded.height, blk.alt)
+            );
+          } else if (blk.url) {
+            bodyParts.push(
+              buildParagraphXml([{ text: `[图片: ${blk.alt || "点击查看"}]`, link: blk.url }], rels, '<w:spacing w:after="100"/>')
+            );
+          }
+          break;
+        }
+        default:
+          break;
+      }
     }
-    for (const part of centralParts) {
-      output.set(part, cursor);
-      cursor += part.length;
-    }
-    output.set(eocd, cursor);
-    return output;
+    const documentXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>' + bodyParts.join("") + '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>';
+    const stylesXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:eastAsia="Microsoft YaHei" w:hAnsi="Calibri" w:cs="Calibri"/><w:sz w:val="21"/><w:szCs w:val="21"/><w:color w:val="1F2329"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>' + [1, 2, 3, 4, 5, 6].map(
+      (lvl) => `<w:style w:type="paragraph" w:styleId="Heading${lvl}"><w:name w:val="heading ${lvl}"/><w:basedOn w:val="Normal"/><w:pPr><w:outlineLvl w:val="${lvl - 1}"/></w:pPr></w:style>`
+    ).join("") + "</w:styles>";
+    const docRelsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + rels.map(
+      (r) => `<Relationship Id="${r.id}" Type="${r.type}" Target="${escapeXml(r.target)}"${r.external ? ' TargetMode="External"' : ""}/>`
+    ).join("") + "</Relationships>";
+    const rootRelsXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>';
+    const mimeByExt = { png: "image/png", jpeg: "image/jpeg", gif: "image/gif", bmp: "image/bmp" };
+    const extraDefaults = [...mediaExts].map((ext) => `<Default Extension="${ext}" ContentType="${mimeByExt[ext] || "application/octet-stream"}"/>`).join("");
+    const contentTypesXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>' + extraDefaults + '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>';
+    return buildZip([
+      { name: "[Content_Types].xml", data: contentTypesXml },
+      { name: "_rels/.rels", data: rootRelsXml },
+      { name: "word/document.xml", data: documentXml },
+      { name: "word/styles.xml", data: stylesXml },
+      { name: "word/_rels/document.xml.rels", data: docRelsXml },
+      ...mediaEntries
+    ]);
   }
 
   // src/exporters/document.js
@@ -2782,158 +3940,38 @@ ${bodyParts.join("\n")}
       totalImages: uniqueUrls.length
     };
   }
-
-  // src/core/xlsx.js
-  function colIndexToLetter(colIndex) {
-    let n = colIndex + 1;
-    let s = "";
-    while (n > 0) {
-      const mod = (n - 1) % 26;
-      s = String.fromCharCode(65 + mod) + s;
-      n = Math.floor((n - 1) / 26);
-    }
-    return s;
-  }
-  function makeUniqueSheetNames(sheets) {
-    const used = /* @__PURE__ */ new Set();
-    return sheets.map((s, idx) => {
-      let base = String(s.name || `Sheet${idx + 1}`).replace(/[:\\/?*[\]]/g, "_").trim().slice(0, 31) || `Sheet${idx + 1}`;
-      let name = base;
-      let counter = 1;
-      while (used.has(name.toLowerCase())) {
-        const suffix = `_${counter++}`;
-        name = base.slice(0, 31 - suffix.length) + suffix;
+  async function buildDocumentDocxBundle(ir, config = {}, onProgress) {
+    const safeName = sanitizeFileName(ir.title);
+    const uniqueUrls = [...new Set((ir.images || []).map((i) => i.url).filter(Boolean))];
+    const embeddedImages = /* @__PURE__ */ new Map();
+    if (uniqueUrls.length > 0) {
+      for (let i = 0; i < uniqueUrls.length; i++) {
+        const url = uniqueUrls[i];
+        onProgress?.(`正在嵌入 Word 图片 (${i + 1}/${uniqueUrls.length})...`);
+        const asset = await fetchBinaryAsset(url);
+        if (asset && asset.bytes.length > 0) {
+          const ext = guessImageExt(url, asset.contentType);
+          const imgMeta = (ir.images || []).find((x) => x.url === url);
+          embeddedImages.set(url, {
+            bytes: asset.bytes,
+            ext,
+            width: imgMeta?.width,
+            height: imgMeta?.height
+          });
+        }
       }
-      used.add(name.toLowerCase());
-      return name;
+    }
+    onProgress?.("正在生成 Word (.docx) 文档...");
+    const bytes = buildDocx(ir, {
+      includeFrontMeta: config.includeFrontMeta !== false,
+      embeddedImages
     });
-  }
-  function estimateDisplayWidth(text) {
-    const str = String(text ?? "");
-    let maxLine = 0;
-    for (const line of str.split(/\r?\n/)) {
-      let w = 0;
-      for (const ch of line) {
-        w += ch.charCodeAt(0) > 255 ? 2 : 1;
-      }
-      if (w > maxLine) maxLine = w;
-    }
-    return maxLine;
-  }
-  function buildXlsx(sheets, options = {}) {
-    const safeSheets = sheets && sheets.length > 0 ? sheets : [{ name: "Sheet1", rows: [[]] }];
-    const sheetNames = makeUniqueSheetNames(safeSheets);
-    const preserveFormulas = Boolean(options.preserveFormulas);
-    const sharedStrings = [];
-    const sharedStringIndex = /* @__PURE__ */ new Map();
-    function addSharedString(str) {
-      const key = String(str);
-      let idx = sharedStringIndex.get(key);
-      if (idx === void 0) {
-        idx = sharedStrings.length;
-        sharedStrings.push(key);
-        sharedStringIndex.set(key, idx);
-      }
-      return idx;
-    }
-    const zipEntries = [];
-    const contentTypeOverrides = [
-      '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>',
-      '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>',
-      '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
-    ];
-    const workbookSheetsXml = [];
-    const workbookRelsXml = [
-      '<Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>',
-      '<Relationship Id="rIdSharedStrings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>'
-    ];
-    safeSheets.forEach((sheet, sIdx) => {
-      const sheetNum = sIdx + 1;
-      const sheetName = sheetNames[sIdx];
-      const rows = sheet.rows || [];
-      const headerRowIdx = typeof sheet.headerRowIndex === "number" ? sheet.headerRowIndex : -1;
-      const colWidths = [];
-      const rowXmlParts = [];
-      for (let r = 0; r < rows.length; r++) {
-        const row = rows[r];
-        if (!row || row.length === 0) continue;
-        const cellXmlParts = [];
-        for (let c = 0; c < row.length; c++) {
-          const rawCell = row[c];
-          if (rawCell === null || rawCell === void 0) continue;
-          const isObj = typeof rawCell === "object";
-          const formula = isObj ? rawCell.formula : null;
-          const val = isObj ? rawCell.value !== void 0 ? rawCell.value : rawCell.text : rawCell;
-          const displayText = isObj && rawCell.text !== void 0 ? rawCell.text : val ?? "";
-          const isBold = isObj && rawCell.bold || r === headerRowIdx;
-          if ((val === null || val === void 0 || val === "") && !formula) continue;
-          const ref = `${colIndexToLetter(c)}${r + 1}`;
-          const styleAttr = r === headerRowIdx ? ' s="2"' : isBold ? ' s="1"' : "";
-          const w = estimateDisplayWidth(displayText);
-          if (!colWidths[c] || w > colWidths[c]) colWidths[c] = w;
-          if (preserveFormulas && formula) {
-            const cleanFormula = String(formula).replace(/^=/, "");
-            const cachedVal = typeof val === "number" && Number.isFinite(val) ? `<v>${val}</v>` : "";
-            cellXmlParts.push(`<c r="${ref}"${styleAttr}><f>${escapeXml(cleanFormula)}</f>${cachedVal}</c>`);
-          } else if (typeof val === "number" && Number.isFinite(val)) {
-            cellXmlParts.push(`<c r="${ref}"${styleAttr}><v>${val}</v></c>`);
-          } else if (typeof val === "boolean") {
-            cellXmlParts.push(`<c r="${ref}" t="b"${styleAttr}><v>${val ? 1 : 0}</v></c>`);
-          } else {
-            const ssi = addSharedString(displayText !== "" ? displayText : val);
-            cellXmlParts.push(`<c r="${ref}" t="s"${styleAttr}><v>${ssi}</v></c>`);
-          }
-        }
-        if (cellXmlParts.length > 0) {
-          rowXmlParts.push(`<row r="${r + 1}">${cellXmlParts.join("")}</row>`);
-        }
-      }
-      let colsXml = "";
-      if (colWidths.length > 0) {
-        const colDefs = [];
-        for (let c = 0; c < colWidths.length; c++) {
-          const width = Math.min(60, Math.max(10, (colWidths[c] || 8) + 3));
-          colDefs.push(`<col min="${c + 1}" max="${c + 1}" width="${width}" customWidth="1"/>`);
-        }
-        colsXml = `<cols>${colDefs.join("")}</cols>`;
-      }
-      let mergesXml = "";
-      const merges = (sheet.merges || []).filter(
-        (m) => m && m.endRow >= m.startRow && m.endCol >= m.startCol && (m.endRow > m.startRow || m.endCol > m.startCol)
-      );
-      if (merges.length > 0) {
-        const refs = merges.map(
-          (m) => `<mergeCell ref="${colIndexToLetter(m.startCol)}${m.startRow + 1}:${colIndexToLetter(m.endCol)}${m.endRow + 1}"/>`
-        );
-        mergesXml = `<mergeCells count="${refs.length}">${refs.join("")}</mergeCells>`;
-      }
-      const sheetXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' + colsXml + `<sheetData>${rowXmlParts.join("")}</sheetData>` + mergesXml + "</worksheet>";
-      zipEntries.push({ name: `xl/worksheets/sheet${sheetNum}.xml`, data: sheetXml });
-      contentTypeOverrides.push(
-        `<Override PartName="/xl/worksheets/sheet${sheetNum}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
-      );
-      workbookSheetsXml.push(
-        `<sheet name="${escapeXml(sheetName)}" sheetId="${sheetNum}" r:id="rIdSheet${sheetNum}"/>`
-      );
-      workbookRelsXml.push(
-        `<Relationship Id="rIdSheet${sheetNum}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${sheetNum}.xml"/>`
-      );
-    });
-    const sharedStringsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${sharedStrings.length}" uniqueCount="${sharedStrings.length}">` + sharedStrings.map((s) => `<si><t xml:space="preserve">${escapeXml(s)}</t></si>`).join("") + "</sst>";
-    const stylesXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Microsoft YaHei"/></font><font><b/><sz val="11"/><name val="Microsoft YaHei"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFEAF7F0"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/></cellXfs></styleSheet>';
-    const workbookXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${workbookSheetsXml.join("")}</sheets></workbook>`;
-    const workbookRels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + workbookRelsXml.join("") + "</Relationships>";
-    const rootRels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>';
-    const contentTypes = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>' + contentTypeOverrides.join("") + "</Types>";
-    zipEntries.push(
-      { name: "[Content_Types].xml", data: contentTypes },
-      { name: "_rels/.rels", data: rootRels },
-      { name: "xl/workbook.xml", data: workbookXml },
-      { name: "xl/_rels/workbook.xml.rels", data: workbookRels },
-      { name: "xl/styles.xml", data: stylesXml },
-      { name: "xl/sharedStrings.xml", data: sharedStringsXml }
-    );
-    return buildZip(zipEntries);
+    return {
+      bytes,
+      filename: `${safeName}.docx`,
+      embeddedCount: embeddedImages.size,
+      totalImages: uniqueUrls.length
+    };
   }
 
   // src/exporters/spreadsheet.js
@@ -3363,7 +4401,17 @@ ${p.text}`).join("\n\n") + "\n";
         summary = "已导出大纲 Markdown";
       }
     } else {
-      if (format === "zip") {
+      if (format === "docx") {
+        const bundle = await buildDocumentDocxBundle(ir, config, onProgress);
+        filename = bundle.filename;
+        downloadBlob(
+          new Blob([bundle.bytes], {
+            type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          }),
+          bundle.filename
+        );
+        summary = `已导出 Word 文档${bundle.totalImages ? `（嵌入图片 ${bundle.embeddedCount}/${bundle.totalImages} 张）` : ""}`;
+      } else if (format === "zip") {
         const bundle = await buildDocumentZipBundle(ir, config, onProgress);
         filename = bundle.filename;
         downloadBlob(new Blob([bundle.bytes], { type: "application/zip" }), bundle.filename);
@@ -3409,24 +4457,24 @@ ${p.text}`).join("\n\n") + "\n";
 
   --tde-brand-light: #07c160;
   --tde-brand-dark: #1fd173;
-  --tde-brand-hover-light: #06ad56;
-  --tde-brand-hover-dark: #19b864;
+  --tde-brand-soft-light: rgba(7, 193, 96, 0.12);
+  --tde-brand-soft-dark: rgba(31, 209, 115, 0.16);
 
-  --tde-surface-light: #ffffff;
-  --tde-surface-dark: #1c1f24;
-  --tde-surface-2-light: #f5f7fa;
-  --tde-surface-2-dark: #262a31;
-  --tde-border-light: rgba(15, 23, 42, 0.12);
-  --tde-border-dark: rgba(255, 255, 255, 0.14);
-  --tde-text-light: #1f2329;
-  --tde-text-dark: #eef2f6;
+  --tde-surface-light: rgba(255, 255, 255, 0.96);
+  --tde-surface-dark: rgba(26, 29, 35, 0.96);
+  --tde-surface-2-light: #f3f5f8;
+  --tde-surface-2-dark: #252932;
+  --tde-border-light: rgba(15, 23, 42, 0.10);
+  --tde-border-dark: rgba(255, 255, 255, 0.12);
+  --tde-text-light: #1e2329;
+  --tde-text-dark: #edf1f7;
   --tde-muted-light: #646a73;
-  --tde-muted-dark: #9aa3af;
-  --tde-shadow-light: 0 8px 28px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.08);
-  --tde-shadow-dark: 0 10px 32px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.35);
+  --tde-muted-dark: #97a1b0;
+  --tde-shadow-light: 0 10px 30px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.06);
+  --tde-shadow-dark: 0 12px 34px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.35);
 
   --tde-brand: var(--tde-brand-light);
-  --tde-brand-hover: var(--tde-brand-hover-light);
+  --tde-brand-soft: var(--tde-brand-soft-light);
   --tde-surface: var(--tde-surface-light);
   --tde-surface-2: var(--tde-surface-2-light);
   --tde-border: var(--tde-border-light);
@@ -3440,7 +4488,7 @@ ${p.text}`).join("\n\n") + "\n";
 @media (prefers-color-scheme: dark) {
   :host {
     --tde-brand: var(--tde-brand-dark);
-    --tde-brand-hover: var(--tde-brand-hover-dark);
+    --tde-brand-soft: var(--tde-brand-soft-dark);
     --tde-surface: var(--tde-surface-dark);
     --tde-surface-2: var(--tde-surface-2-dark);
     --tde-border: var(--tde-border-dark);
@@ -3453,7 +4501,7 @@ ${p.text}`).join("\n\n") + "\n";
 @supports (color: light-dark(white, black)) {
   :host {
     --tde-brand: light-dark(var(--tde-brand-light), var(--tde-brand-dark));
-    --tde-brand-hover: light-dark(var(--tde-brand-hover-light), var(--tde-brand-hover-dark));
+    --tde-brand-soft: light-dark(var(--tde-brand-soft-light), var(--tde-brand-soft-dark));
     --tde-surface: light-dark(var(--tde-surface-light), var(--tde-surface-dark));
     --tde-surface-2: light-dark(var(--tde-surface-2-light), var(--tde-surface-2-dark));
     --tde-border: light-dark(var(--tde-border-light), var(--tde-border-dark));
@@ -3465,7 +4513,7 @@ ${p.text}`).join("\n\n") + "\n";
 :host([data-theme="light"]) {
   color-scheme: only light;
   --tde-brand: var(--tde-brand-light);
-  --tde-brand-hover: var(--tde-brand-hover-light);
+  --tde-brand-soft: var(--tde-brand-soft-light);
   --tde-surface: var(--tde-surface-light);
   --tde-surface-2: var(--tde-surface-2-light);
   --tde-border: var(--tde-border-light);
@@ -3477,7 +4525,7 @@ ${p.text}`).join("\n\n") + "\n";
 :host([data-theme="dark"]) {
   color-scheme: only dark;
   --tde-brand: var(--tde-brand-dark);
-  --tde-brand-hover: var(--tde-brand-hover-dark);
+  --tde-brand-soft: var(--tde-brand-soft-dark);
   --tde-surface: var(--tde-surface-dark);
   --tde-surface-2: var(--tde-surface-2-dark);
   --tde-border: var(--tde-border-dark);
@@ -3486,14 +4534,30 @@ ${p.text}`).join("\n\n") + "\n";
   --tde-shadow: var(--tde-shadow-dark);
 }
 
-/* 锚定位置（底部留出 46px 避开腾讯文档工作表 Tab 栏与缩放状态栏） */
-:host([data-pos="bottom-right"]) { right: 20px; bottom: 46px; left: auto; top: auto; }
-:host([data-pos="bottom-left"])  { left: 20px; bottom: 46px; right: auto; top: auto; }
-:host([data-pos="top-right"])    { right: 20px; top: 68px; left: auto; bottom: auto; }
-:host([data-pos="top-left"])     { left: 20px; top: 68px; right: auto; bottom: auto; }
+/* 预设停靠位置（顶部 112px 完美避开标题栏+格式工具栏；底部 48px 完美避开工作表栏+缩放条） */
+:host([data-pos="bottom-right"]) { right: 18px; bottom: 48px; left: auto; top: auto; }
+:host([data-pos="bottom-left"])  { left: 18px; bottom: 48px; right: auto; top: auto; }
+:host([data-pos="top-right"])    { right: 18px; top: 112px; left: auto; bottom: auto; }
+:host([data-pos="top-left"])     { left: 18px; top: 112px; right: auto; bottom: auto; }
 
 * {
   box-sizing: border-box;
+}
+
+svg.tde-ico {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  display: block;
+}
+
+@keyframes tde-spin {
+  from { transform: rotate(0deg); }
+  to   { transform: rotate(360deg); }
+}
+
+.tde-spin {
+  animation: tde-spin 0.9s linear infinite;
 }
 
 .tde-wrap {
@@ -3509,22 +4573,54 @@ ${p.text}`).join("\n\n") + "\n";
   align-items: flex-start;
 }
 
-/* 悬浮组合胶囊 */
+/* 精致克制的悬浮工具胶囊 */
 .tde-fab {
   display: inline-flex;
-  align-items: stretch;
+  align-items: center;
+  height: 36px;
   border-radius: 10px;
   overflow: hidden;
+  background: var(--tde-surface);
+  color: var(--tde-text);
+  border: 1px solid var(--tde-border);
   box-shadow: var(--tde-shadow);
-  background: var(--tde-brand);
-  color: #ffffff;
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  transition: box-shadow 0.15s ease, opacity 0.15s ease;
+}
+
+.tde-fab.is-dragging {
+  opacity: 0.88;
+  cursor: grabbing;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.22);
+}
+
+.tde-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 100%;
+  color: var(--tde-muted);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.tde-drag-handle:hover {
+  color: var(--tde-text);
+  background: var(--tde-surface-2);
+}
+
+.tde-drag-handle:active {
+  cursor: grabbing;
 }
 
 .tde-fab button {
   appearance: none;
   border: none;
   margin: 0;
+  height: 100%;
   background: transparent;
   color: inherit;
   font: inherit;
@@ -3536,51 +4632,97 @@ ${p.text}`).join("\n\n") + "\n";
 }
 
 .tde-fab button:hover:not(:disabled) {
-  background: rgba(0, 0, 0, 0.1);
+  background: var(--tde-surface-2);
 }
 
 .tde-fab button:focus-visible {
-  outline: 2px solid #ffffff;
-  outline-offset: -3px;
+  outline: 2px solid var(--tde-brand);
+  outline-offset: -2px;
 }
 
 .tde-fab button:disabled {
-  opacity: 0.72;
+  opacity: 0.65;
   cursor: wait;
 }
 
 .tde-quick-btn {
-  padding: 9px 13px;
+  padding: 0 11px 0 6px;
   font-weight: 600;
-  letter-spacing: 0.01em;
+  font-size: 12.5px;
+}
+
+.tde-quick-btn .tde-accent-dot {
+  color: var(--tde-brand);
+  display: inline-flex;
+  align-items: center;
 }
 
 .tde-badge {
   font-size: 10px;
   font-weight: 700;
   padding: 1px 5px;
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.22);
+  border-radius: 5px;
+  background: var(--tde-brand-soft);
+  color: var(--tde-brand);
   letter-spacing: 0.03em;
 }
 
-.tde-menu-btn {
-  padding: 0 10px;
-  border-left: 1px solid rgba(255, 255, 255, 0.24) !important;
-  font-size: 12px;
+.tde-icon-btn {
+  width: 30px;
+  padding: 0;
+  justify-content: center;
+  color: var(--tde-muted) !important;
+  border-left: 1px solid var(--tde-border) !important;
 }
 
-.tde-menu-btn[aria-expanded="true"] {
-  background: rgba(0, 0, 0, 0.16);
+.tde-icon-btn:hover:not(:disabled) {
+  color: var(--tde-text) !important;
 }
 
-/* 弹出面板（兼容原生 popover="auto" 与手动显示） */
+.tde-icon-btn[aria-expanded="true"] {
+  background: var(--tde-surface-2);
+  color: var(--tde-brand) !important;
+}
+
+/* 极简收起圆标态 */
+.tde-mini-orb {
+  appearance: none;
+  width: 38px;
+  height: 38px;
+  border-radius: 999px;
+  border: 1px solid var(--tde-border);
+  background: var(--tde-surface);
+  color: var(--tde-brand);
+  box-shadow: var(--tde-shadow);
+  backdrop-filter: blur(10px);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.72;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+  touch-action: none;
+  user-select: none;
+}
+
+.tde-mini-orb:hover {
+  opacity: 1;
+  transform: scale(1.06);
+}
+
+.tde-mini-orb:focus-visible {
+  opacity: 1;
+  outline: 2px solid var(--tde-brand);
+  outline-offset: 2px;
+}
+
+/* 弹出面板（支持原生 popover="auto" 与手动回退） */
 .tde-panel {
   margin: 0;
   padding: 0;
-  width: 304px;
-  max-width: calc(100vw - 32px);
-  max-height: min(540px, calc(100vh - 110px));
+  width: 312px;
+  max-width: calc(100vw - 24px);
+  max-height: min(540px, calc(100vh - 96px));
   overflow-y: auto;
   background: var(--tde-surface);
   color: var(--tde-text);
@@ -3588,14 +4730,14 @@ ${p.text}`).join("\n\n") + "\n";
   border: 1px solid var(--tde-border);
   border-radius: 12px;
   box-shadow: var(--tde-shadow);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   inset: auto;
 }
 
-/* 非原生 popover 降级显隐 */
 .tde-panel:not([popover]) {
-  position: absolute;
-  bottom: calc(100% + 10px);
-  right: 0;
+  position: fixed;
+  z-index: 2147483645;
   display: none;
 }
 
@@ -3603,11 +4745,6 @@ ${p.text}`).join("\n\n") + "\n";
   display: block;
 }
 
-:host([data-pos="bottom-left"]) .tde-panel:not([popover]) { right: auto; left: 0; }
-:host([data-pos="top-right"]) .tde-panel:not([popover])   { bottom: auto; top: calc(100% + 10px); right: 0; }
-:host([data-pos="top-left"]) .tde-panel:not([popover])    { bottom: auto; top: calc(100% + 10px); left: 0; right: auto; }
-
-/* 原生 popover 定位 */
 .tde-panel[popover] {
   position: fixed;
   z-index: 2147483645;
@@ -3616,8 +4753,8 @@ ${p.text}`).join("\n\n") + "\n";
 @media (prefers-reduced-motion: no-preference) {
   .tde-panel[popover] {
     opacity: 0;
-    translate: 0 6px;
-    transition: opacity 0.13s ease, translate 0.13s ease, display 0.13s ease, overlay 0.13s ease;
+    translate: 0 5px;
+    transition: opacity 0.12s ease, translate 0.12s ease, display 0.12s ease, overlay 0.12s ease;
     transition-behavior: allow-discrete;
   }
   .tde-panel[popover]:popover-open {
@@ -3625,7 +4762,7 @@ ${p.text}`).join("\n\n") + "\n";
     translate: 0 0;
     @starting-style {
       opacity: 0;
-      translate: 0 6px;
+      translate: 0 5px;
     }
   }
 }
@@ -3641,7 +4778,7 @@ ${p.text}`).join("\n\n") + "\n";
 .tde-header-title {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   font-weight: 700;
   font-size: 13.5px;
 }
@@ -3650,11 +4787,12 @@ ${p.text}`).join("\n\n") + "\n";
   font-size: 11px;
   color: var(--tde-muted);
   font-weight: 500;
+  margin-top: 1px;
 }
 
 .tde-tabs {
   display: flex;
-  gap: 4px;
+  gap: 3px;
   background: var(--tde-surface-2);
   padding: 2px;
   border-radius: 7px;
@@ -3673,6 +4811,10 @@ ${p.text}`).join("\n\n") + "\n";
   cursor: pointer;
 }
 
+.tde-tab:hover {
+  color: var(--tde-text);
+}
+
 .tde-tab.is-active {
   background: var(--tde-surface);
   color: var(--tde-text);
@@ -3686,7 +4828,7 @@ ${p.text}`).join("\n\n") + "\n";
 .tde-menu-list {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
 }
 
 .tde-item {
@@ -3697,7 +4839,7 @@ ${p.text}`).join("\n\n") + "\n";
   background: transparent;
   color: var(--tde-text);
   font: inherit;
-  padding: 9px 10px;
+  padding: 8px 10px;
   border-radius: 8px;
   cursor: pointer;
   display: flex;
@@ -3720,7 +4862,7 @@ ${p.text}`).join("\n\n") + "\n";
   justify-content: space-between;
   gap: 8px;
   font-weight: 600;
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
 .tde-item-desc {
@@ -3733,14 +4875,14 @@ ${p.text}`).join("\n\n") + "\n";
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--tde-brand) 16%, transparent);
+  background: var(--tde-brand-soft);
   color: var(--tde-brand);
 }
 
 hr.tde-sep {
   border: none;
   border-top: 1px solid var(--tde-border);
-  margin: 6px 2px;
+  margin: 5px 2px;
 }
 
 /* 设置区 */
@@ -3782,10 +4924,17 @@ hr.tde-sep {
 }
 
 .tde-setting-row input[type="checkbox"] {
-  width: 16px;
-  height: 16px;
+  width: 15px;
+  height: 15px;
   accent-color: var(--tde-brand);
   cursor: pointer;
+}
+
+.tde-actions-row {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 4px;
 }
 
 .tde-footer {
@@ -3801,7 +4950,7 @@ hr.tde-sep {
 .tde-link {
   color: var(--tde-brand);
   text-decoration: none;
-  font-weight: 500;
+  font-weight: 600;
 }
 
 .tde-link:hover {
@@ -3810,13 +4959,14 @@ hr.tde-sep {
 
 /* 非阻塞 Toast */
 .tde-toast {
-  max-width: 320px;
-  padding: 9px 13px;
+  max-width: 312px;
+  padding: 9px 12px;
   border-radius: 9px;
   background: var(--tde-surface);
   color: var(--tde-text);
   border: 1px solid var(--tde-border);
   box-shadow: var(--tde-shadow);
+  backdrop-filter: blur(12px);
   font-size: 12.5px;
   display: none;
   align-items: center;
@@ -3839,6 +4989,16 @@ hr.tde-sep {
 
   // src/ui/panel.js
   var HOST_ID = "tde-root-host";
+  var ICONS = {
+    grip: `<svg class="tde-ico" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="5.5" cy="4" r="1.1"/><circle cx="10.5" cy="4" r="1.1"/><circle cx="5.5" cy="8" r="1.1"/><circle cx="10.5" cy="8" r="1.1"/><circle cx="5.5" cy="12" r="1.1"/><circle cx="10.5" cy="12" r="1.1"/></svg>`,
+    download: `<svg class="tde-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v7.5m0 0-3-3m3 3 3-3"/><path d="M2.5 11.5v1.2A1.3 1.3 0 0 0 3.8 14h8.4a1.3 1.3 0 0 0 1.3-1.3v-1.2"/></svg>`,
+    chevron: `<svg class="tde-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 6.2 3.5 3.6 3.5-3.6"/></svg>`,
+    minus: `<svg class="tde-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3.5 8h9"/></svg>`,
+    spinner: `<svg class="tde-ico tde-spin" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 2a6 6 0 1 0 6 6"/></svg>`,
+    check: `<svg class="tde-ico" viewBox="0 0 16 16" fill="none" stroke="#07c160" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 8.5 3.2 3.2L13 4.8"/></svg>`,
+    error: `<svg class="tde-ico" viewBox="0 0 16 16" fill="none" stroke="#ef4444" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8"/></svg>`,
+    info: `<svg class="tde-ico" viewBox="0 0 16 16" fill="none" stroke="#f59e0b" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 7v4m0-6.2v.2"/></svg>`
+  };
   var ExporterUI = class {
     constructor() {
       this.host = null;
@@ -3849,13 +5009,13 @@ hr.tde-sep {
       this.toastTimer = null;
       this.supportsPopover = Object.hasOwn(HTMLElement.prototype, "popover");
       this.panelOpen = false;
+      this.wasDragged = false;
     }
     mount() {
       if (document.getElementById(HOST_ID)) return;
       const cfg = getConfig();
       this.host = document.createElement("div");
       this.host.id = HOST_ID;
-      this.applyHostAttributes(cfg);
       this.shadow = this.host.attachShadow({ mode: "open" });
       const style = document.createElement("style");
       style.textContent = PANEL_STYLES;
@@ -3870,25 +5030,54 @@ hr.tde-sep {
       this.wrap.appendChild(this.toastEl);
       this.fabEl = document.createElement("div");
       this.fabEl.className = "tde-fab";
+      this.dragHandle = document.createElement("div");
+      this.dragHandle.className = "tde-drag-handle";
+      this.dragHandle.title = "按住拖动悬浮窗位置";
+      this.dragHandle.innerHTML = ICONS.grip;
       this.quickBtn = document.createElement("button");
       this.quickBtn.type = "button";
       this.quickBtn.className = "tde-quick-btn";
       this.quickBtn.addEventListener("click", () => {
+        if (this.wasDragged) return;
         const formats = getFormatOptions(this.docType);
         this.triggerExport(formats[0]?.id || "md");
       });
       this.menuBtn = document.createElement("button");
       this.menuBtn.type = "button";
-      this.menuBtn.className = "tde-menu-btn";
+      this.menuBtn.className = "tde-icon-btn";
       this.menuBtn.id = "tde-menu-trigger";
       this.menuBtn.setAttribute("aria-haspopup", "menu");
       this.menuBtn.setAttribute("aria-expanded", "false");
       this.menuBtn.setAttribute("aria-label", "选择导出格式与设置");
       this.menuBtn.title = "选择导出格式 / 设置";
-      this.menuBtn.textContent = "▾";
+      this.menuBtn.innerHTML = ICONS.chevron;
+      this.collapseBtn = document.createElement("button");
+      this.collapseBtn.type = "button";
+      this.collapseBtn.className = "tde-icon-btn";
+      this.collapseBtn.setAttribute("aria-label", "收起悬浮窗");
+      this.collapseBtn.title = "收起为极简圆标";
+      this.collapseBtn.innerHTML = ICONS.minus;
+      this.collapseBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.closePanel();
+        updateConfig({ collapsed: true });
+      });
+      this.fabEl.appendChild(this.dragHandle);
       this.fabEl.appendChild(this.quickBtn);
       this.fabEl.appendChild(this.menuBtn);
+      this.fabEl.appendChild(this.collapseBtn);
       this.wrap.appendChild(this.fabEl);
+      this.miniOrb = document.createElement("button");
+      this.miniOrb.type = "button";
+      this.miniOrb.className = "tde-mini-orb";
+      this.miniOrb.title = "腾讯文档导出（点击展开 / 按住拖动）";
+      this.miniOrb.setAttribute("aria-label", "展开腾讯文档导出面板");
+      this.miniOrb.innerHTML = ICONS.download;
+      this.miniOrb.addEventListener("click", () => {
+        if (this.wasDragged) return;
+        updateConfig({ collapsed: false });
+      });
+      this.wrap.appendChild(this.miniOrb);
       this.panelEl = document.createElement("div");
       this.panelEl.className = "tde-panel";
       this.panelEl.id = "tde-export-panel";
@@ -3896,24 +5085,105 @@ hr.tde-sep {
         this.panelEl.setAttribute("popover", "auto");
       }
       this.wrap.appendChild(this.panelEl);
+      this.bindDrag(this.dragHandle);
+      this.bindDrag(this.miniOrb);
       this.bindMenuInteractions();
+      this.applyHostLayout(cfg);
       this.renderQuickButton();
       this.renderPanel();
+      window.addEventListener("resize", () => {
+        const c = getConfig();
+        if (c.customPos) this.applyHostLayout(c);
+        if (this.isPanelOpen()) this.positionPopoverNearTrigger();
+      });
       onConfigChange((newCfg) => {
-        this.applyHostAttributes(newCfg);
+        this.applyHostLayout(newCfg);
         if (this.activeTab === "settings") this.renderPanel();
       });
       document.body.appendChild(this.host);
       log(`UI 已挂载 (文档类型: ${this.docType}, v${SCRIPT_VERSION})`);
     }
-    applyHostAttributes(cfg) {
+    /** 应用停靠位置 / 拖拽坐标 / 收起态 / 主题 */
+    applyHostLayout(cfg) {
       if (!this.host) return;
-      this.host.setAttribute("data-pos", cfg.buttonPosition || "bottom-right");
+      const collapsed = Boolean(cfg.collapsed);
+      this.fabEl.classList.toggle("tde-hidden", collapsed);
+      this.miniOrb.classList.toggle("tde-hidden", !collapsed);
       if (cfg.theme === "light" || cfg.theme === "dark") {
         this.host.setAttribute("data-theme", cfg.theme);
       } else {
         this.host.removeAttribute("data-theme");
       }
+      if (cfg.customPos && typeof cfg.customPos.x === "number" && typeof cfg.customPos.y === "number") {
+        this.host.removeAttribute("data-pos");
+        const maxX = Math.max(12, window.innerWidth - (collapsed ? 50 : 220));
+        const maxY = Math.max(12, window.innerHeight - 52);
+        const clampedX = Math.max(12, Math.min(maxX, cfg.customPos.x));
+        const clampedY = Math.max(12, Math.min(maxY, cfg.customPos.y));
+        this.host.style.left = `${Math.round(clampedX)}px`;
+        this.host.style.top = `${Math.round(clampedY)}px`;
+        this.host.style.right = "auto";
+        this.host.style.bottom = "auto";
+      } else {
+        this.host.style.left = "";
+        this.host.style.top = "";
+        this.host.style.right = "";
+        this.host.style.bottom = "";
+        this.host.setAttribute("data-pos", cfg.buttonPosition || "bottom-right");
+      }
+    }
+    /** 绑定指针拖拽（位移 > 5px 判定为拖动，松手后自动夹紧视口并持久化） */
+    bindDrag(handleEl) {
+      let startX = 0;
+      let startY = 0;
+      let originLeft = 0;
+      let originTop = 0;
+      let dragging = false;
+      const onMove = (e) => {
+        const dx = e.clientX - startX;
+        const dy = e.clientY - startY;
+        if (!dragging && Math.hypot(dx, dy) > 5) {
+          dragging = true;
+          this.wasDragged = true;
+          this.fabEl.classList.add("is-dragging");
+          this.closePanel();
+        }
+        if (!dragging) return;
+        const hostRect = this.host.getBoundingClientRect();
+        const maxX = Math.max(8, window.innerWidth - hostRect.width - 8);
+        const maxY = Math.max(8, window.innerHeight - hostRect.height - 8);
+        const nextX = Math.max(8, Math.min(maxX, originLeft + dx));
+        const nextY = Math.max(8, Math.min(maxY, originTop + dy));
+        this.host.removeAttribute("data-pos");
+        this.host.style.left = `${Math.round(nextX)}px`;
+        this.host.style.top = `${Math.round(nextY)}px`;
+        this.host.style.right = "auto";
+        this.host.style.bottom = "auto";
+      };
+      const onUp = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        this.fabEl.classList.remove("is-dragging");
+        if (dragging) {
+          const rect = this.host.getBoundingClientRect();
+          updateConfig({ customPos: { x: Math.round(rect.left), y: Math.round(rect.top) } });
+          setTimeout(() => {
+            this.wasDragged = false;
+          }, 60);
+        }
+        dragging = false;
+      };
+      handleEl.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        this.wasDragged = false;
+        const rect = this.host.getBoundingClientRect();
+        startX = e.clientX;
+        startY = e.clientY;
+        originLeft = rect.left;
+        originTop = rect.top;
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+      });
     }
     refreshDocType() {
       const next = detectCurrentDocType();
@@ -3924,23 +5194,24 @@ hr.tde-sep {
         log(`文档类型已更新为: ${this.docType}`);
       }
     }
+    /** 智能视口翻转定位：根据当前悬浮窗在屏幕的实际坐标自动向上/向下、向左/向右展开 */
     positionPopoverNearTrigger() {
-      if (!this.supportsPopover) return;
-      const rect = this.fabEl.getBoundingClientRect();
-      const measuredW = this.panelEl.offsetWidth || 304;
+      const anchor = this.fabEl.classList.contains("tde-hidden") ? this.miniOrb : this.fabEl;
+      const rect = anchor.getBoundingClientRect();
+      const measuredW = this.panelEl.offsetWidth || 312;
       const measuredH = this.panelEl.offsetHeight || 360;
       const panelW = Math.min(measuredW, window.innerWidth - 24);
-      const panelH = Math.min(measuredH, window.innerHeight - 90);
-      const pos = getConfig().buttonPosition || "bottom-right";
-      let left = pos.includes("left") ? rect.left : rect.right - panelW;
+      const panelH = Math.min(measuredH, window.innerHeight - 80);
+      let left = rect.right - panelW;
+      if (left < 12) left = rect.left;
       left = Math.max(12, Math.min(window.innerWidth - panelW - 12, left));
+      const spaceAbove = rect.top - 12;
+      const spaceBelow = window.innerHeight - rect.bottom - 12;
       let top;
-      if (pos.startsWith("top")) {
-        top = rect.bottom + 10;
-        if (top + panelH > window.innerHeight - 12) top = Math.max(12, rect.top - panelH - 10);
+      if (spaceAbove >= panelH + 10 || spaceAbove >= spaceBelow) {
+        top = Math.max(12, rect.top - panelH - 10);
       } else {
-        top = rect.top - panelH - 10;
-        if (top < 12) top = Math.min(window.innerHeight - panelH - 12, rect.bottom + 10);
+        top = Math.min(window.innerHeight - panelH - 12, rect.bottom + 10);
       }
       this.panelEl.style.left = `${Math.round(left)}px`;
       this.panelEl.style.top = `${Math.round(Math.max(12, top))}px`;
@@ -3957,6 +5228,7 @@ hr.tde-sep {
         this.panelEl.classList.add("is-open");
         this.panelOpen = true;
         this.menuBtn.setAttribute("aria-expanded", "true");
+        this.positionPopoverNearTrigger();
       }
       if (focusFirst) {
         const firstItem = this.panelEl.querySelector(".tde-item:not(:disabled)");
@@ -4038,12 +5310,12 @@ hr.tde-sep {
       const fmtUpper = (defaultFmt?.id || "MD").toUpperCase();
       if (this.busy) {
         this.quickBtn.disabled = true;
-        this.quickBtn.innerHTML = `<span>⏳</span><span>导出中...</span>`;
+        this.quickBtn.innerHTML = `<span class="tde-accent-dot">${ICONS.spinner}</span><span>导出中...</span>`;
         return;
       }
       this.quickBtn.disabled = false;
       this.quickBtn.title = `一键导出当前${meta.label}为 ${defaultFmt?.label || fmtUpper}`;
-      this.quickBtn.innerHTML = `<span>${meta.icon}</span><span>导出 ${fmtUpper}</span><span class="tde-badge">${meta.badge}</span>`;
+      this.quickBtn.innerHTML = `<span class="tde-accent-dot">${ICONS.download}</span><span>导出 ${fmtUpper}</span><span class="tde-badge">${meta.badge}</span>`;
     }
     renderPanel() {
       const meta = DOC_TYPE_META[this.docType] || DOC_TYPE_META.unknown;
@@ -4055,7 +5327,7 @@ hr.tde-sep {
       header.className = "tde-header";
       header.innerHTML = `
       <div>
-        <div class="tde-header-title">${meta.icon} ${meta.label}导出</div>
+        <div class="tde-header-title"><span style="color:var(--tde-brand);display:inline-flex">${ICONS.download}</span><span>${meta.label}导出</span></div>
         <div class="tde-header-sub">Tencent Docs Exporter v${SCRIPT_VERSION}</div>
       </div>
       <div class="tde-tabs" role="tablist">
@@ -4111,7 +5383,7 @@ hr.tde-sep {
           <div class="tde-item-top">
             <span>${cfg.exportAllSheets ? "☑" : "☐"} 导出全部工作表</span>
           </div>
-          <div class="tde-item-desc">${cfg.exportAllSheets ? "当前：自动拉取并导出所有工作表 Tab" : "当前：仅导出正在查看的单个工作表"}</div>
+          <div class="tde-item-desc">${cfg.exportAllSheets ? "自动拉取并导出所有工作表 Tab" : "仅导出当前正在查看的工作表"}</div>
         `;
           toggleBtn.addEventListener("click", () => {
             updateConfig({ exportAllSheets: !cfg.exportAllSheets });
@@ -4124,7 +5396,7 @@ hr.tde-sep {
       } else {
         const box = document.createElement("div");
         box.className = "tde-settings";
-        const addSelect = (label, hint, key, options) => {
+        const addSelect = (label, hint, key, options, onAfterChange) => {
           const row = document.createElement("div");
           row.className = "tde-setting-row";
           const lbl = document.createElement("label");
@@ -4137,7 +5409,10 @@ hr.tde-sep {
             if (cfg[key] === val) opt.selected = true;
             sel.appendChild(opt);
           }
-          sel.addEventListener("change", () => updateConfig({ [key]: sel.value }));
+          sel.addEventListener("change", () => {
+            updateConfig({ [key]: sel.value });
+            onAfterChange?.();
+          });
           row.appendChild(lbl);
           row.appendChild(sel);
           box.appendChild(row);
@@ -4158,24 +5433,41 @@ hr.tde-sep {
           row.appendChild(chk);
           box.appendChild(row);
         };
-        addSelect("悬浮按钮位置", "自定义停靠角落", "buttonPosition", [
-          ["bottom-right", "右下角"],
-          ["bottom-left", "左下角"],
-          ["top-right", "右上角"],
-          ["top-left", "左上角"]
-        ]);
-        addSelect("面板外观主题", "自动跟随系统或手动固定", "theme", [
+        addSelect(
+          "预设停靠角落",
+          "也可直接按住左侧圆点自由拖动",
+          "buttonPosition",
+          [
+            ["bottom-right", "右下角"],
+            ["bottom-left", "左下角"],
+            ["top-right", "右上角"],
+            ["top-left", "左上角"]
+          ],
+          () => updateConfig({ customPos: null })
+        );
+        addSelect("面板外观主题", "跟随系统或手动锁定", "theme", [
           ["auto", "跟随系统"],
           ["light", "浅色"],
           ["dark", "深色"]
         ]);
         addCheck("导出后复制到剪贴板", "文本类格式自动同步复制", "autoCopyText");
-        addCheck("包含文档头元信息", "Markdown/HTML 顶部附带来源与时间", "includeFrontMeta");
+        addCheck("包含文档头元信息", "MD / HTML / DOCX 附带来源与时间", "includeFrontMeta");
         addCheck("导出全部工作表", "关闭则仅导出当前激活表格 Tab", "exportAllSheets");
         addCheck("XLSX 保留公式", "关闭则优先写入计算结果值", "preserveFormulas");
         addCheck("使用 <img> 标签", "Markdown 图片输出 HTML img 标签", "useImageTag");
-        const resetRow = document.createElement("div");
-        resetRow.style.cssText = "display:flex;justify-content:flex-end;padding-top:4px;";
+        const actionsRow = document.createElement("div");
+        actionsRow.className = "tde-actions-row";
+        if (cfg.customPos) {
+          const resetPosBtn = document.createElement("button");
+          resetPosBtn.type = "button";
+          resetPosBtn.className = "tde-tab";
+          resetPosBtn.textContent = "重置拖拽位置";
+          resetPosBtn.addEventListener("click", () => {
+            updateConfig({ customPos: null });
+            this.showToast("已复位至预设停靠角落", "info", 2e3);
+          });
+          actionsRow.appendChild(resetPosBtn);
+        }
         const resetBtn = document.createElement("button");
         resetBtn.type = "button";
         resetBtn.className = "tde-tab";
@@ -4184,14 +5476,14 @@ hr.tde-sep {
           resetConfig();
           this.showToast("已恢复默认设置", "info", 2e3);
         });
-        resetRow.appendChild(resetBtn);
-        box.appendChild(resetRow);
+        actionsRow.appendChild(resetBtn);
+        box.appendChild(actionsRow);
         this.panelEl.appendChild(box);
       }
       const footer = document.createElement("div");
       footer.className = "tde-footer";
       footer.innerHTML = `
-      <span>控制台: exportTencentDoc()</span>
+      <span>按住左侧圆点可任意拖动</span>
       <a class="tde-link" href="https://github.com/FrozenYears/TencentDocsExporter" target="_blank" rel="noopener">GitHub</a>
     `;
       this.panelEl.appendChild(footer);
@@ -4201,9 +5493,9 @@ hr.tde-sep {
         clearTimeout(this.toastTimer);
         this.toastTimer = null;
       }
-      const icons = { success: "✅", error: "❌", info: "⏳" };
+      const icon = level === "success" ? ICONS.check : level === "error" ? ICONS.error : ICONS.info;
       this.toastEl.setAttribute("data-level", level);
-      this.toastEl.textContent = `${icons[level] || "ℹ️"} ${message}`;
+      this.toastEl.innerHTML = `${icon}<span>${message}</span>`;
       this.toastEl.classList.add("is-show");
       if (duration > 0) {
         this.toastTimer = setTimeout(() => {

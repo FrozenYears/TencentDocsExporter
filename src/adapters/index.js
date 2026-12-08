@@ -17,13 +17,15 @@ import { extractResume } from './resume.js';
 /** 每种文档类型对应的推荐导出格式（第 0 项为默认一键导出格式） */
 export const FORMAT_OPTIONS_BY_TYPE = {
   [DOC_TYPES.DOC]: [
-    { id: 'md', label: 'Markdown (.md)', desc: '保留标题、表格、代码块与图片链接', badge: '推荐' },
+    { id: 'docx', label: 'Word 文档 (.docx)', desc: '原生 Word 格式，完整保留标题、列表、表格与内嵌图片', badge: '原生' },
+    { id: 'md', label: 'Markdown (.md)', desc: '保留标题、表格、代码块与图片链接', badge: '常用' },
     { id: 'zip', label: '离线图文包 (.zip)', desc: 'Markdown + 本地图片文件夹，离线可用' },
     { id: 'html', label: '网页文件 (.html)', desc: '内置清爽排版样式，可直接打印为 PDF' },
     { id: 'txt', label: '纯文本 (.txt)', desc: '去除格式符号的纯净正文' },
   ],
   [DOC_TYPES.SMARTCANVAS]: [
     { id: 'md', label: 'Markdown (.md)', desc: '保留块结构、列表与图片链接', badge: '推荐' },
+    { id: 'docx', label: 'Word 文档 (.docx)', desc: '转换为原生 Word 文档，保留标题与表格' },
     { id: 'zip', label: '离线图文包 (.zip)', desc: 'Markdown + 本地图片打包' },
     { id: 'html', label: '网页文件 (.html)', desc: '内置排版样式，方便归档与打印' },
     { id: 'txt', label: '纯文本 (.txt)', desc: '纯净文字内容' },
@@ -65,6 +67,7 @@ export const FORMAT_OPTIONS_BY_TYPE = {
   ],
   [DOC_TYPES.FORM]: [
     { id: 'md', label: 'Markdown 问卷 (.md)', desc: '整理标题、说明与每道题及选项', badge: '推荐' },
+    { id: 'docx', label: 'Word 问卷 (.docx)', desc: '导出原生 Word 问卷，方便打印分发' },
     { id: 'html', label: '网页问卷 (.html)', desc: '清爽排版，便于打印存档' },
     { id: 'json', label: 'JSON 配置 (.json)', desc: '收集表原始结构数据' },
   ],
@@ -75,11 +78,13 @@ export const FORMAT_OPTIONS_BY_TYPE = {
   ],
   [DOC_TYPES.MARKDOWN]: [
     { id: 'md', label: '原始 Markdown (.md)', desc: '无损直出原始 Markdown 源码', badge: '推荐' },
+    { id: 'docx', label: 'Word 文档 (.docx)', desc: '转换为原生 Word 文档' },
     { id: 'zip', label: '离线图文包 (.zip)', desc: 'Markdown + 本地图片打包' },
     { id: 'html', label: '网页文件 (.html)', desc: '渲染为可阅读 HTML 文档' },
   ],
   [DOC_TYPES.RESUME]: [
-    { id: 'md', label: 'Markdown (.md)', desc: '结构化简历文本', badge: '推荐' },
+    { id: 'docx', label: 'Word 简历 (.docx)', desc: '原生 Word 文档，方便二次编辑与打印', badge: '原生' },
+    { id: 'md', label: 'Markdown (.md)', desc: '结构化简历文本' },
     { id: 'html', label: '网页简历 (.html)', desc: '内置排版样式，可直接打印 PDF' },
     { id: 'json', label: 'JSON 数据 (.json)', desc: '原始简历数据' },
   ],

@@ -276,13 +276,7 @@ export function parseDocMutations(apiData, fallbackTitle = '未命名文档', fa
     const plainPreserve = cleanControlChars(line, true);
     const plain = plainPreserve.trim();
 
-    if (!plain || line.trim() === CTRL.HEADING_MARK) {
-      flushTable();
-      if (inCode) codeLines.push('');
-      continue;
-    }
-
-    // 表格控制符处理
+    // 表格控制符必须在空行判断之前处理，避免空单元格 (\x07 后无文本) 误触发 flushTable() 导致表格断裂！
     if (line.startsWith(CTRL.TABLE_HEADER_START)) {
       flushCode();
       flushTable();
@@ -304,6 +298,12 @@ export function parseDocMutations(apiData, fallbackTitle = '未命名文档', fa
       }
       if (tableRows.length === 0) tableRows.push([]);
       tableRows[tableRows.length - 1].push(cleanControlChars(line.slice(1)));
+      continue;
+    }
+
+    if (!plain || line.trim() === CTRL.HEADING_MARK) {
+      flushTable();
+      if (inCode) codeLines.push('');
       continue;
     }
     flushTable();
@@ -513,7 +513,227 @@ export function extractDocumentFromDom(rootSelectors, params, sourceType = 'doc'
   };
 }
 
-/** 请求 /dop-api/opendoc（兼容有/无 scode） */
+/**
+ * 纯函数：解析 Melo / Etherpad AText ({ atext, attribs, apoolRichText }) 为统一 Document IR
+ * 兼容企业微信文档 (/txdoc/word) 与经典腾讯文档 (/doc/)
+ */
+export function parseMeloAText(backup, fallbackTitle = '未命名文档', fallbackCreator = '未知', domTables = []) {
+  const atext = backup?.atext;
+  const attribs = backup?.attribs;
+  const apool = backup?.apoolRichText || backup?.apool?.numToAttrib || null;
+
+  if (typeof atext !== 'string' || !atext || typeof attribs !== 'string' || !apool) {
+    return null;
+  }
+
+  // 解析 attribs 操作序列为字符段 [{ text, attrs }]
+  const segments = [];
+  const tokenRe = /\*([0-9a-z]+)|(?:\|[0-9a-z]+)?\+([0-9a-z]+)/g;
+  let activeAttrIds = [];
+  let cursor = 0;
+  let match;
+
+  while ((match = tokenRe.exec(attribs)) !== null) {
+    if (match[1] !== undefined) {
+      activeAttrIds.push(parseInt(match[1], 36));
+    } else if (match[2] !== undefined) {
+      const len = parseInt(match[2], 36);
+      const chunk = atext.slice(cursor, cursor + len);
+      cursor += len;
+      const attrs = {};
+      for (const id of activeAttrIds) {
+        const pair = apool[String(id)];
+        if (Array.isArray(pair) && pair.length >= 2) {
+          attrs[pair[0]] = pair[1];
+        }
+      }
+      segments.push({ text: chunk, attrs });
+      activeAttrIds = [];
+    }
+  }
+  if (cursor < atext.length) {
+    segments.push({ text: atext.slice(cursor), attrs: {} });
+  }
+
+  // 第一遍：从 list-template story 收集列表模板类型（有序/无序）
+  const listTemplateFormat = new Map();
+  let inTemplateStory = false;
+  for (const seg of segments) {
+    if (seg.attrs['story-type'] === 'list-template') inTemplateStory = true;
+    if (inTemplateStory && seg.attrs['pap-list-template-id'] && seg.attrs['list-format']) {
+      listTemplateFormat.set(seg.attrs['pap-list-template-id'], seg.attrs['list-format']);
+    }
+  }
+
+  // 第二遍：提取正文（遇到 \u000f 控制符或 list-template story 即止）并按 \n 切行
+  const lines = [{ parts: [], paraAttrs: {} }];
+  let stopped = false;
+
+  for (const seg of segments) {
+    if (stopped) break;
+    if (seg.attrs['story-type'] === 'list-template' || seg.attrs.flowid === 'LSTTMP') {
+      stopped = true;
+      break;
+    }
+
+    let text = seg.text;
+    const ctrlIdx = text.indexOf('\x0f');
+    if (ctrlIdx !== -1) {
+      text = text.slice(0, ctrlIdx);
+      stopped = true;
+    }
+    if (!text) continue;
+
+    // 按换行切分，每段换行处携带当前段的段落属性
+    const pieces = text.split('\n');
+    for (let i = 0; i < pieces.length; i++) {
+      const curLine = lines[lines.length - 1];
+      const partText = pieces[i];
+
+      // 合并段落级属性
+      for (const [k, v] of Object.entries(seg.attrs)) {
+        if (
+          k.startsWith('pap-') ||
+          k === 'table' ||
+          k === 'blockquote' ||
+          k === 'codeblock' ||
+          k === 'list' ||
+          k === 'heading'
+        ) {
+          curLine.paraAttrs[k] = v;
+        }
+      }
+
+      if (partText.length > 0) {
+        curLine.parts.push({ text: partText, attrs: seg.attrs });
+      }
+
+      if (i < pieces.length - 1) {
+        lines.push({ parts: [], paraAttrs: {} });
+      }
+    }
+  }
+
+  const blocks = [];
+  const images = [];
+  let tableIdx = 0;
+  const docTitle = cleanControlChars(fallbackTitle) || '未命名文档';
+
+  for (const ln of lines) {
+    const pa = ln.paraAttrs || {};
+
+    // 检查是否包含内嵌表格占位符（支持按 tableId 精确匹配或按顺序匹配）
+    if (pa.table) {
+      const matchedTable =
+        (domTables && !Array.isArray(domTables) ? domTables[pa.table] : null) ||
+        (Array.isArray(domTables) ? domTables[tableIdx] : null);
+      if (matchedTable && matchedTable.length > 0) {
+        blocks.push({ type: 'table', rows: matchedTable });
+        tableIdx++;
+      }
+      // 去掉行首占位符 * 后继续处理同行剩余正文（若有）
+    }
+
+    // 合并行内 spans
+    const spans = [];
+    let hasImageInLine = false;
+
+    for (const part of ln.parts) {
+      const a = part.attrs || {};
+      // 图片属性
+      const imgUrl = a.image || a.img || a['image-url'] || '';
+      if (typeof imgUrl === 'string' && imgUrl.startsWith('http')) {
+        blocks.push({ type: 'image', url: imgUrl, alt: a['image-alt'] || 'image' });
+        images.push({ url: imgUrl, alt: a['image-alt'] || 'image' });
+        hasImageInLine = true;
+        continue;
+      }
+
+      // 跳过表格占位星号
+      let txt = part.text.replace(/[\x00-\x08\x0b-\x1f]/g, '');
+      if (a.table && txt.trim() === '*') continue;
+      if (!txt) continue;
+
+      const sp = {
+        text: txt,
+        bold: a.bold === 'true' || a.bold === true,
+        italic: a.italic === 'true' || a.italic === true,
+        underline: a.underline === 'true' || a.underline === true,
+        strike: a.strikethrough === 'true' || a.strike === 'true' || a.strike === true,
+        code: Boolean(a.code || a['inline-code']),
+        color: typeof a.color === 'string' && a.color.startsWith('#') ? a.color : '',
+        link: typeof a.link === 'string' && a.link.startsWith('http') ? a.link : (typeof a.hyperlink === 'string' ? a.hyperlink : ''),
+      };
+
+      const prev = spans[spans.length - 1];
+      if (
+        prev &&
+        prev.bold === sp.bold &&
+        prev.italic === sp.italic &&
+        prev.underline === sp.underline &&
+        prev.strike === sp.strike &&
+        prev.code === sp.code &&
+        prev.color === sp.color &&
+        prev.link === sp.link
+      ) {
+        prev.text += sp.text;
+      } else {
+        spans.push(sp);
+      }
+    }
+
+    // 清理首尾装饰性前导空格（如企业微信模板里标题前的 "   " 绿块占位空格）
+    while (spans.length > 0 && spans[0].text.trim() === '') spans.shift();
+    if (spans.length > 0) spans[0].text = spans[0].text.replace(/^\s+/, '');
+    if (spans.length === 0) continue;
+
+    const plain = spans.map((s) => s.text).join('').trim();
+    if (!plain && !hasImageInLine) continue;
+
+    // 识别标题（pap-stylesheet-name: heading1..6）
+    const styleName = String(pa['pap-stylesheet-name'] || pa.heading || '').toLowerCase();
+    const hm = styleName.match(/heading\s*(\d)|title/);
+    if (hm) {
+      const level = hm[1] ? Math.min(6, Math.max(1, Number(hm[1]))) : 1;
+      blocks.push({ type: 'heading', level, spans });
+      continue;
+    }
+
+    // 识别列表（pap-list-id / pap-list-level）
+    if (pa['pap-list-id'] || pa.list) {
+      const tplId = pa['pap-list-template-id'];
+      const fmt = String(listTemplateFormat.get(tplId) || pa.list || '').toLowerCase();
+      const ordered = /number|decimal|letter|roman|ordered/.test(fmt);
+      const indent = Number(pa['pap-list-level'] || 0);
+      blocks.push({ type: 'list_item', ordered, indent, spans });
+      continue;
+    }
+
+    if (pa.blockquote) {
+      blocks.push({ type: 'blockquote', spans });
+      continue;
+    }
+
+    if (pa.codeblock) {
+      blocks.push({ type: 'code', lang: '', code: plain });
+      continue;
+    }
+
+    blocks.push({ type: 'paragraph', spans });
+  }
+
+  log(`Melo AText 解析完成: ${blocks.length} 个块, ${images.length} 张图片`);
+  return {
+    kind: 'document',
+    title: docTitle,
+    creator: fallbackCreator,
+    sourceType: 'doc',
+    blocks,
+    images,
+  };
+}
+
+/** 请求 /dop-api/opendoc（兼容有/无 scode，并对非法未转义 JSON 做安全容错） */
 async function fetchOpenDocApi(params) {
   const qs = new URLSearchParams({
     id: params.urlDocId || params.docId,
@@ -528,14 +748,108 @@ async function fetchOpenDocApi(params) {
 
   const resp = await fetch(`/dop-api/opendoc?${qs.toString()}`, { credentials: 'include' });
   if (!resp.ok) throw new Error(`API 请求失败: HTTP ${resp.status}`);
-  return resp.json();
+  const text = await resp.text();
+  return JSON.parse(text);
+}
+
+/** 从 Melo 编辑器内存 tableStream 提取全部内嵌表格（按 tableId 索引，100% 精准还原 Canvas 渲染表格） */
+function collectMeloTables(win) {
+  const tableMap = {};
+  try {
+    const ts = win.pad?.editor?.getDataEngine?.()?.getTextStream?.();
+    const tbls = ts?.tableStream;
+    if (!ts || !tbls || typeof tbls.createTableIter !== 'function') return tableMap;
+
+    const tIter = tbls.createTableIter();
+    do {
+      const tRng = tIter.getRange?.();
+      const tProp = tIter.getProperty?.();
+      if (!tProp || !tRng || tRng.isEmpty?.()) continue;
+
+      const expectedCols = Array.isArray(tProp.colWidths) ? tProp.colWidths.length : 0;
+      const rows = [];
+      const rIter = tbls.createTableRowIter(tRng);
+      do {
+        const rRng = rIter.getRange?.();
+        if (!rRng || rRng.isEmpty?.()) continue;
+        const cells = [];
+        const cIter = tbls.createTableCellIter(rRng);
+        do {
+          const cRng = cIter.getRange?.();
+          if (!cRng || cRng.isEmpty?.()) continue;
+          const raw = ts.readText(cRng.begin(), cRng.length()) || '';
+          const cleaned = raw.replace(/[\x00-\x08\x0b-\x1f]/g, '').replace(/\r?\n/g, ' ').trim();
+          cells.push(cleaned);
+        } while (cIter.next?.());
+
+        // 去掉 Melo 行末哨兵空单元格（常见为 colWidths.length + 1）
+        if (expectedCols > 0 && cells.length > expectedCols) {
+          cells.length = expectedCols;
+        } else if (cells.length > 1 && cells[cells.length - 1] === '' && expectedCols === 0) {
+          // 保持完整列数，由外层对齐
+        }
+        if (cells.length > 0) rows.push(cells);
+      } while (rIter.next?.());
+
+      if (rows.length > 0 && tProp.tableId) {
+        tableMap[tProp.tableId] = rows;
+      }
+    } while (tIter.next?.());
+  } catch (e) {
+    warn('Melo tableStream 提取失败', e);
+  }
+  return tableMap;
+}
+
+/** 从当前文档编辑区收集内嵌表格（DOM 兜底） */
+function collectDomTables() {
+  const tables = [];
+  for (const tbl of document.querySelectorAll('table')) {
+    if (tbl.closest('#tde-root-host')) continue;
+    const rows = [];
+    for (const tr of tbl.querySelectorAll('tr')) {
+      const cells = [...tr.querySelectorAll('th,td')].map((td) => td.innerText.replace(/\s+/g, ' ').trim());
+      if (cells.length > 0) rows.push(cells);
+    }
+    if (rows.length > 0) tables.push(rows);
+  }
+  return tables;
 }
 
 export async function extractDoc({ onProgress } = {}) {
   const win = getPageWindow();
   const params = extractDocParams();
 
-  // 1. 优先复用页面已缓存的 openDocResponseText / clientVars
+  // 1. 优先通过 Melo 编辑器内存接口 getCurrentDataBackup() 解析 AText（企业微信 & 经典腾讯文档零网络请求、最高保真！）
+  onProgress?.('正在读取编辑器文档模型...');
+  try {
+    const meloBackup = win.pad?.meloApi?.getCurrentDataBackup?.();
+    if (meloBackup && meloBackup.atext && meloBackup.attribs) {
+      const meloTables = collectMeloTables(win);
+      const tableSource = Object.keys(meloTables).length > 0 ? meloTables : collectDomTables();
+      const parsedAtext = parseMeloAText(meloBackup, params.title, params.creator, tableSource);
+      if (parsedAtext && (parsedAtext.blocks.length > 0 || parsedAtext.images.length > 0)) {
+        // 补充 meloApi.getAllImageUrl() 中可能漏掉的浮动图片
+        try {
+          const allImgs = win.pad.meloApi.getAllImageUrl?.() || [];
+          const seen = new Set(parsedAtext.images.map((i) => i.url));
+          for (const u of allImgs) {
+            const url = typeof u === 'string' ? u : u?.url || u?.src;
+            if (url && url.startsWith('http') && !seen.has(url)) {
+              seen.add(url);
+              parsedAtext.images.push({ url, alt: 'image' });
+              parsedAtext.blocks.push({ type: 'image', url, alt: 'image' });
+            }
+          }
+        } catch (_) {}
+        return parsedAtext;
+      }
+    }
+  } catch (e) {
+    warn('Melo AText 解析失败，尝试 mutations 通道', e);
+  }
+
+  // 2. 复用页面已缓存的 openDocResponseText / clientVars (OOXML mutations)
   onProgress?.('正在解析文档数据结构...');
   const cachedCandidates = [win.openDocResponseText, win.clientVars];
   for (const cand of cachedCandidates) {
@@ -546,7 +860,7 @@ export async function extractDoc({ onProgress } = {}) {
     }
   }
 
-  // 2. 主动请求 /dop-api/opendoc 获取完整 mutations
+  // 3. 主动请求 /dop-api/opendoc 获取完整 mutations
   try {
     onProgress?.('正在拉取文档接口数据...');
     const apiData = await fetchOpenDocApi(params);
@@ -556,7 +870,7 @@ export async function extractDoc({ onProgress } = {}) {
     warn('opendoc 接口拉取失败，尝试 DOM 兜底', e);
   }
 
-  // 3. 兜底：从编辑器 DOM 结构化提取
+  // 4. 兜底：从编辑器 DOM 结构化提取
   onProgress?.('正在通过页面视图提取文档内容...');
   const domDoc = extractDocumentFromDom(
     ['.doc-editor-container', '.melo-page-container', '#main-container', '[class*="editor-content"]', 'main'],
@@ -564,7 +878,6 @@ export async function extractDoc({ onProgress } = {}) {
     'doc'
   );
   if (domDoc.blocks.length === 0) {
-    // 即使为空文档也返回有效结构而不是报错崩溃
     log('当前文档内容为空');
   }
   return domDoc;

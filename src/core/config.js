@@ -7,7 +7,9 @@ const STORAGE_KEY = 'tde_config_v2';
 
 export const DEFAULT_CONFIG = {
   buttonPosition: 'bottom-right', // 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left'
-  includeFrontMeta: true,         // Markdown/HTML 顶部是否包含来源/作者/导出时间元信息
+  customPos: null,                // 用户拖拽后的自定义坐标 { x: number, y: number }，为 null 时走预设角落
+  collapsed: false,               // 是否收起为极简圆标
+  includeFrontMeta: true,         // Markdown/HTML/DOCX 顶部是否包含来源/作者/导出时间元信息
   autoCopyText: true,             // 导出文本类格式（MD/TXT/CSV）时是否顺带复制到剪贴板
   useImageTag: false,             // Markdown 图片使用 <img> 还是 ![](url)
   exportAllSheets: true,          // 表格/智能表格是否导出全部工作表（false 则仅导出当前工作表）
