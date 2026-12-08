@@ -5,77 +5,246 @@
 
 import { extractDocParams, getPageWindow, inflateBase64Zlib, log, warn } from '../core/env.js';
 
+/** 格式化毫秒时间戳为本地日期字符串 */
+function formatSmartDate(tsVal, fmtStr = '') {
+  const num = Number(tsVal);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const d = new Date(num);
+  if (Number.isNaN(d.getTime())) return null;
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const datePart = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  // 仅当格式串包含小时或冒号时才追加时分（避免把 yyyy-mm-dd 的月份 mm 误判为分钟）
+  if (/[Hh:]/.test(String(fmtStr || ''))) {
+    return `${datePart} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }
+  return datePart;
+}
+
+/** 收集单选 / 多选字段的选项 ID -> 文本映射 */
+function buildOptionMap(fieldDef) {
+  const options = new Map();
+  const candidates = [
+    fieldDef?.k17?.k3, // 单选 (type 17)
+    fieldDef?.k9?.k3, // 多选 (type 9)
+    fieldDef?.k18?.k3, // 兼容旧版结构
+    fieldDef?.options,
+  ];
+  for (const list of candidates) {
+    if (!Array.isArray(list)) continue;
+    for (const opt of list) {
+      if (opt && (opt.k1 || opt.id)) {
+        options.set(String(opt.k1 || opt.id), opt.k2 || opt.text || opt.name || String(opt.k1 || opt.id));
+      }
+    }
+  }
+  return options;
+}
+
+/** 解析计算字段缓存 k36.k1（关联 k18、公式 k19、查找引用 k20 等服务端渲染值） */
+function parseComputedCacheK36(k36) {
+  if (!k36 || typeof k36.k1 !== 'string' || !k36.k1.trim()) return null;
+  try {
+    const parsed = JSON.parse(k36.k1);
+    const items = Array.isArray(parsed?.data) ? parsed.data : [];
+    const texts = [];
+    let singleLink = '';
+    for (const item of items) {
+      if (item === null || item === undefined) continue;
+      if (typeof item === 'string' || typeof item === 'number') {
+        texts.push(String(item));
+      } else if (typeof item === 'object') {
+        const t = item.text ?? item.name ?? item.title ?? item.value ?? '';
+        if (t !== '' && t !== null && t !== undefined) {
+          texts.push(String(t));
+          if (items.length === 1 && (item.link || item.url)) {
+            singleLink = String(item.link || item.url);
+          }
+        }
+      }
+    }
+    const joined = texts.join(', ').trim();
+    if (!joined) return null;
+    return singleLink ? { value: joined, text: joined, hyperlink: singleLink } : { value: joined, text: joined };
+  } catch {
+    return null;
+  }
+}
+
+/** 格式化富文本 / 选项 / 人员 / 附件 / 超链接数组 */
+function formatSmartArray(arr, typeId, options, userMap) {
+  if (!Array.isArray(arr) || arr.length === 0) return null;
+
+  // 文本富文本段 (type 1): 各 run 连续拼接，不插入逗号
+  if (typeId === 1) {
+    const text = arr
+      .map((item) => {
+        if (item === null || item === undefined) return '';
+        if (typeof item === 'string' || typeof item === 'number') return String(item);
+        return String(item.k2 ?? item.text ?? item.name ?? item.title ?? '');
+      })
+      .join('');
+    return text ? { value: text, text } : null;
+  }
+
+  // 超链接字段 (type 8): [{ k1: 'url', k2: 显示名, k3: 链接地址 }]
+  if (typeId === 8) {
+    const links = [];
+    for (const item of arr) {
+      if (!item) continue;
+      if (typeof item === 'string') {
+        links.push({ label: item, url: item });
+      } else if (typeof item === 'object') {
+        const url = String(item.k3 || item.url || item.link || '').trim();
+        const label = String(item.k2 || item.text || item.name || url).trim();
+        if (label || url) links.push({ label: label || url, url });
+      }
+    }
+    if (links.length === 0) return null;
+    if (links.length === 1) {
+      const { label, url } = links[0];
+      return url
+        ? { value: label, text: label, hyperlink: url }
+        : { value: label, text: label };
+    }
+    const joined = links.map((l) => (l.url && l.label !== l.url ? `${l.label} (${l.url})` : l.label)).join(', ');
+    return { value: joined, text: joined };
+  }
+
+  // 单选/多选/人员/图片/附件/关联等数组字段
+  const parts = [];
+  for (const item of arr) {
+    if (item === null || item === undefined) continue;
+    if (typeof item === 'string' || typeof item === 'number') {
+      const s = String(item);
+      parts.push(options.get(s) || userMap.get(s) || s);
+    } else if (typeof item === 'object') {
+      const idKey = item.k1 ? String(item.k1) : '';
+      const txt =
+        item.text ||
+        item.k2 ||
+        item.name ||
+        item.title ||
+        item.url ||
+        item.k3 ||
+        item.link ||
+        (idKey ? options.get(idKey) || userMap.get(idKey) || idKey : '');
+      if (txt) parts.push(String(txt));
+    }
+  }
+  const joined = parts.join(', ');
+  return joined ? { value: joined, text: joined } : null;
+}
+
 /** 解析单条记录中某个字段的值，还原为人类可读字符串与原始值 */
 function formatSmartFieldValue(rawVal, fieldDef, userMap) {
   if (rawVal === null || rawVal === undefined) return null;
 
-  // 选项字典（单选/多选字段的选项定义在 k17.k3 或 k18.k3 等位置）
-  const options = new Map();
-  const optList = fieldDef?.k17?.k3 || fieldDef?.k18?.k3 || fieldDef?.options || [];
-  if (Array.isArray(optList)) {
-    for (const opt of optList) {
-      if (opt && (opt.k1 || opt.id)) {
-        options.set(opt.k1 || opt.id, opt.k2 || opt.text || opt.name || String(opt.k1 || opt.id));
-      }
-    }
-  }
+  const options = buildOptionMap(fieldDef);
 
-  // 递归提取段/数组值
+  // 基础标量值
   if (typeof rawVal === 'string' || typeof rawVal === 'number' || typeof rawVal === 'boolean') {
-    const mapped = options.get(String(rawVal));
+    if (typeof rawVal === 'boolean') return { value: rawVal, text: rawVal ? '是' : '否' };
+    const mapped = options.get(String(rawVal)) || userMap.get(String(rawVal));
     if (mapped !== undefined) return { value: mapped, text: mapped };
     return { value: rawVal, text: String(rawVal) };
   }
 
   if (Array.isArray(rawVal)) {
-    const parts = [];
-    for (const item of rawVal) {
-      if (item === null || item === undefined) continue;
-      if (typeof item === 'string' || typeof item === 'number') {
-        const s = String(item);
-        parts.push(options.get(s) || userMap.get(s) || s);
-      } else if (typeof item === 'object') {
-        // 富文本片段 / 附件 / 链接 / 选项 / 人员
-        const txt =
-          item.text ||
-          item.k2 ||
-          item.name ||
-          item.title ||
-          item.url ||
-          item.link ||
-          (item.k1 ? (options.get(item.k1) || userMap.get(item.k1) || item.k1) : '');
-        if (txt) parts.push(String(txt));
-      }
-    }
-    const joined = parts.join(', ');
-    return joined ? { value: joined, text: joined } : null;
+    return formatSmartArray(rawVal, fieldDef?.k31, options, userMap);
   }
 
   if (typeof rawVal === 'object') {
-    // 复选框 / 日期时间戳 / 富文本对象 / 链接对象
+    // 腾讯智能表格标准单元格信封：{ k<typeId>: 实际值, k30: 字段类型, k31: 编辑者UID, k32: 编辑时间, k36?: 计算缓存 }
+    const isTypedEnvelope = 'k30' in rawVal || 'k31' in rawVal || 'k32' in rawVal || 'k36' in rawVal;
+
+    // 1) 优先读取计算字段缓存 k36（关联 k18、公式 k19、查找引用 k20 等）
+    if (rawVal.k36) {
+      const cached = parseComputedCacheK36(rawVal.k36);
+      if (cached) return cached;
+    }
+
+    if (isTypedEnvelope) {
+      const typeId = rawVal.k30 ?? fieldDef?.k31;
+      const payload = typeId !== undefined ? rawVal[`k${typeId}`] : undefined;
+      if (payload === null || payload === undefined || payload === '') return null;
+
+      // 自动编号 (type 25): { k1: "1", k2: "REQ-20260410-0001", k3: "hash" }
+      if (typeId === 25 && typeof payload === 'object') {
+        const code = payload.k2 || payload.k1 || '';
+        return code ? { value: String(code), text: String(code) } : null;
+      }
+
+      // 进度字段 (type 14): 数值百分比（如 10 -> 10%，XLSX 保留真实百分比格式）
+      if (typeId === 14 && (typeof payload === 'number' || (typeof payload === 'string' && payload.trim() !== ''))) {
+        const n = Number(payload);
+        if (Number.isFinite(n)) {
+          const isPercent = fieldDef?.k14?.k1 === 0 || fieldDef?.k14?.k1 === undefined;
+          if (isPercent) {
+            return { value: n / 100, text: `${n}%`, style: { numFmt: '0%' } };
+          }
+          return { value: n, text: String(n) };
+        }
+      }
+
+      // 日期 / 创建时间 / 修改时间 (type 4 / 21 / 22)
+      if (typeId === 4 || typeId === 21 || typeId === 22) {
+        const fmt = fieldDef?.[`k${typeId}`]?.k1 || fieldDef?.k4?.k1 || '';
+        const formatted = formatSmartDate(payload, fmt);
+        if (formatted) return { value: formatted, text: formatted };
+      }
+
+      // 数字 / 货币 / 评分 (type 2 / 13)
+      if ((typeId === 2 || typeId === 13) && (typeof payload === 'number' || typeof payload === 'string')) {
+        const n = Number(payload);
+        if (Number.isFinite(n)) return { value: n, text: String(payload) };
+      }
+
+      // 电话 / 邮箱 (type 15 / 16): 保持字符串，避免 Excel 转成科学计数法
+      if (typeId === 15 || typeId === 16) {
+        const s = String(payload).trim();
+        return s ? { value: s, text: s } : null;
+      }
+
+      // 复选框 (type 3 / boolean)
+      if (typeof payload === 'boolean') {
+        return { value: payload, text: payload ? '是' : '否' };
+      }
+
+      if (Array.isArray(payload)) {
+        return formatSmartArray(payload, typeId, options, userMap);
+      }
+
+      if (typeof payload === 'string' || typeof payload === 'number') {
+        const s = String(payload);
+        const mapped = options.get(s) || userMap.get(s);
+        if (mapped !== undefined) return { value: mapped, text: mapped };
+        return { value: payload, text: s };
+      }
+
+      if (typeof payload === 'object') {
+        const txt = payload.k2 || payload.text || payload.name || payload.title || payload.k1 || '';
+        return txt ? { value: String(txt), text: String(txt) } : null;
+      }
+
+      return null;
+    }
+
+    // 2) 兼容非信封精简对象（旧版数据结构或单元测试 fixture）
     if (typeof rawVal.k1 === 'boolean') {
       return { value: rawVal.k1, text: rawVal.k1 ? '是' : '否' };
     }
     if (rawVal.k1 !== undefined && typeof rawVal.k1 === 'number' && fieldDef?.k31 === 4) {
-      // 日期字段（毫秒时间戳）
-      const d = new Date(rawVal.k1);
-      if (!Number.isNaN(d.getTime())) {
-        const str = d.toISOString().slice(0, 10);
-        return { value: str, text: str };
-      }
+      const formatted = formatSmartDate(rawVal.k1, fieldDef?.k4?.k1);
+      if (formatted) return { value: formatted, text: formatted };
     }
     if (Array.isArray(rawVal.k1)) {
-      return formatSmartFieldValue(rawVal.k1, fieldDef, userMap);
+      return formatSmartArray(rawVal.k1, fieldDef?.k31, options, userMap);
     }
     if (typeof rawVal.k1 === 'string' || typeof rawVal.k1 === 'number') {
       const s = String(rawVal.k1);
-      // 可能是时间戳字符串
       if (fieldDef?.k31 === 4 && /^\d{12,13}$/.test(s)) {
-        const d = new Date(Number(s));
-        if (!Number.isNaN(d.getTime())) {
-          const str = d.toISOString().slice(0, 10);
-          return { value: str, text: str };
-        }
+        const formatted = formatSmartDate(s, fieldDef?.k4?.k1);
+        if (formatted) return { value: formatted, text: formatted };
       }
       const mapped = options.get(s) || userMap.get(s);
       if (mapped !== undefined) return { value: mapped, text: mapped };
@@ -90,15 +259,15 @@ function formatSmartFieldValue(rawVal, fieldDef, userMap) {
     if (rawVal.value !== undefined) {
       return formatSmartFieldValue(rawVal.value, fieldDef, userMap);
     }
-    // 兜底序列化
-    const values = Object.values(rawVal).filter((v) => typeof v === 'string' || typeof v === 'number');
-    if (values.length > 0) {
-      const joined = values.join(' ');
-      return { value: joined, text: joined };
-    }
   }
 
   return null;
+}
+
+/** 过滤出真正的智能表格数据子表（排除 dashboard 仪表盘、收集表、隐藏标签页） */
+export function filterSmartSheetHeaders(headerList) {
+  if (!Array.isArray(headerList)) return [];
+  return headerList.filter((h) => h && !h.hidden && (!h.type || h.type === 'smartsheet'));
 }
 
 /**
@@ -225,38 +394,53 @@ export async function extractSmartSheet({ config, onProgress } = {}) {
   const cv = win.clientVars || {};
   const ccv = cv.collab_client_vars || {};
   const headerList = ccv.header?.[0]?.d || [];
-  const activeTabId = params.tab || headerList[0]?.id || '';
+  const dataHeaders = filterSmartSheetHeaders(headerList);
+  const activeTabId = params.tab || dataHeaders[0]?.id || headerList[0]?.id || '';
 
   const sheets = [];
 
-  if (headerList.length > 0) {
+  if (dataHeaders.length > 0) {
     const targets = exportAll
-      ? headerList.filter((h) => !h.hidden)
-      : headerList.filter((h) => h.id === activeTabId);
-    const listToExport = targets.length > 0 ? targets : [headerList[0]];
+      ? dataHeaders
+      : dataHeaders.filter((h) => h.id === activeTabId);
+    const listToExport = targets.length > 0 ? targets : [dataHeaders[0]];
 
-    log(`检测到智能表格，共 ${headerList.length} 张子表，本次导出 ${listToExport.length} 张`);
+    log(`检测到智能表格，共 ${dataHeaders.length} 张数据子表（总标签 ${headerList.length}），本次导出 ${listToExport.length} 张`);
 
     for (const tabInfo of listToExport) {
       const tabId = tabInfo.id;
-      const tabName = tabInfo.name || tabId;
+      const tabName = tabInfo.name || tabInfo.title || tabId;
       onProgress?.(`正在解析子表「${tabName}」...`);
 
-      let b64 = '';
-      // 当前已激活子表优先直接复用内存中的 clientVars
+      let parsedSheet = null;
+      // 当前已激活子表优先尝试复用内存中的 clientVars，并核对子表 ID 防止 SPA 切页错位
       if (tabId === activeTabId && Array.isArray(ccv.initialAttributedText?.text)) {
-        b64 = ccv.initialAttributedText.text[0]?.smartsheet || '';
+        const inlineB64 = ccv.initialAttributedText.text[0]?.smartsheet || '';
+        if (inlineB64) {
+          try {
+            const jsonText = await inflateBase64Zlib(inlineB64);
+            const candidate = parseSmartSheetPayload(jsonText, tabName);
+            if (!candidate.id || candidate.id === 'smartsheet' || candidate.id === tabId) {
+              parsedSheet = candidate;
+            }
+          } catch (e) {
+            warn(`解析内联智能表子表 ${tabName} 失败，改走接口拉取`, e);
+          }
+        }
       }
-      if (!b64) {
+      if (!parsedSheet) {
         try {
-          b64 = await fetchSmartSheetTabBase64(params, tabId);
+          const b64 = await fetchSmartSheetTabBase64(params, tabId);
+          if (b64) {
+            const jsonText = await inflateBase64Zlib(b64);
+            parsedSheet = parseSmartSheetPayload(jsonText, tabName);
+          }
         } catch (e) {
           warn(`拉取智能表子表 ${tabName} 失败`, e);
         }
       }
-      if (b64) {
-        const jsonText = await inflateBase64Zlib(b64);
-        sheets.push(parseSmartSheetPayload(jsonText, tabName));
+      if (parsedSheet) {
+        sheets.push(parsedSheet);
       }
     }
   } else {

@@ -1072,7 +1072,7 @@
   // src/adapters/smartcanvas.js
   function extractBlockSpans(block) {
     const spans = [];
-    const textList = block?.text || block?.content?.text || block?.value?.text || block?.properties?.title || block?.data?.text || null;
+    const textList = block?.props?.title || block?.props?.text || block?.text || block?.content?.text || block?.value?.text || block?.properties?.title || block?.data?.text || null;
     if (typeof textList === "string") {
       return textList ? [{ text: textList }] : [];
     }
@@ -1112,8 +1112,11 @@
     }
     return spans;
   }
+  function normalizeRecordId(key) {
+    return String(key || "").replace(/^(?:block|record|page):/i, "");
+  }
   function parseSmartCanvasMemoryCache(memoryCache, params) {
-    const rawCache = (typeof memoryCache?.getCache === "function" ? memoryCache.getCache() : null) || memoryCache?.cache || null;
+    const rawCache = (typeof memoryCache?.getCache === "function" ? memoryCache.getCache() : null) || memoryCache?.cache || memoryCache || null;
     if (!rawCache) return null;
     const recordMap = /* @__PURE__ */ new Map();
     const collect = (source) => {
@@ -1123,14 +1126,18 @@
           if (v instanceof Map || v && typeof v === "object" && !v.type && !v.value && !v.id) {
             collect(v);
           } else {
-            recordMap.set(k, v?.value || v);
+            const val = v?.value || v;
+            const cleanId = normalizeRecordId(val?.id || k);
+            if (cleanId && val && typeof val === "object") recordMap.set(cleanId, val);
           }
         }
       } else if (typeof source === "object") {
         for (const [k, v] of Object.entries(source)) {
           if (v && typeof v === "object") {
             if (v.type || v.blockType || v.value?.type) {
-              recordMap.set(k, v.value || v);
+              const val = v.value || v;
+              const cleanId = normalizeRecordId(val?.id || k);
+              if (cleanId) recordMap.set(cleanId, val);
             } else if (k === "block" || k === "blocks" || k === "page" || k === "record") {
               collect(v);
             }
@@ -1146,7 +1153,7 @@
       const kids = rec?.children || rec?.content || [];
       if (Array.isArray(kids)) {
         for (const cid of kids) {
-          if (typeof cid === "string") childIds.add(cid);
+          if (typeof cid === "string") childIds.add(normalizeRecordId(cid));
         }
       }
     }
@@ -1161,7 +1168,8 @@
     const images = [];
     const visited = /* @__PURE__ */ new Set();
     let detectedTitle = params.title;
-    const visit = (id, depth = 0) => {
+    const visit = (rawId, depth = 0) => {
+      const id = normalizeRecordId(rawId);
       if (!id || visited.has(id)) return;
       visited.add(id);
       const rec = recordMap.get(id);
@@ -1170,21 +1178,25 @@
       const spans = extractBlockSpans(rec);
       const plain = spans.map((s) => s.text).join("").trim();
       if (type === "page" || type === "doc") {
-        if (plain && (!detectedTitle || detectedTitle === "未命名文档")) {
-          detectedTitle = plain;
+        if (plain) {
+          if (!detectedTitle || detectedTitle === "未命名文档" || /^TDE_TEST/.test(detectedTitle)) {
+            detectedTitle = plain;
+          }
+          const hasKids = Array.isArray(rec.children || rec.content) && (rec.children || rec.content).length > 0;
+          if (!hasKids) blocks.push({ type: "paragraph", spans });
         }
       } else if (/^heading|header|h[1-6]$/.test(type)) {
         const m = type.match(/(\d)/);
-        const level = Number(rec.level || rec.headingLevel || (m ? m[1] : 2));
+        const level = Number(rec.level || rec.headingLevel || rec.props?.level || (m ? m[1] : 2));
         if (plain) blocks.push({ type: "heading", level: Math.min(6, Math.max(1, level)), spans });
       } else if (type.includes("code")) {
-        const code = plain || String(rec.code || rec.content?.code || "");
-        const lang = rec.lang || rec.language || "";
+        const code = plain || String(rec.code || rec.props?.code || rec.content?.code || "");
+        const lang = rec.lang || rec.language || rec.props?.language || "";
         if (code) blocks.push({ type: "code", lang, code });
       } else if (type.includes("image") || type === "img") {
-        const url = rec.url || rec.src || rec.imageUrl || rec.data?.url || "";
+        const url = rec.url || rec.src || rec.props?.url || rec.props?.src || rec.imageUrl || rec.data?.url || "";
         if (url && String(url).startsWith("http")) {
-          const alt = rec.alt || rec.name || "image";
+          const alt = rec.alt || rec.name || rec.props?.alt || "image";
           blocks.push({ type: "image", url, alt });
           images.push({ url, alt });
         }
@@ -1199,7 +1211,7 @@
           blocks.push({
             type: "list_item",
             ordered: false,
-            checked: Boolean(rec.checked || rec.done),
+            checked: Boolean(rec.checked || rec.done || rec.props?.checked),
             indent: Math.max(0, depth - 1),
             spans
           });
@@ -2333,59 +2345,194 @@
   }
 
   // src/adapters/smartsheet.js
-  function formatSmartFieldValue(rawVal, fieldDef, userMap) {
-    if (rawVal === null || rawVal === void 0) return null;
+  function formatSmartDate(tsVal, fmtStr = "") {
+    const num = Number(tsVal);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    const d = new Date(num);
+    if (Number.isNaN(d.getTime())) return null;
+    const pad2 = (n) => String(n).padStart(2, "0");
+    const datePart = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    if (/[Hh:]/.test(String(fmtStr || ""))) {
+      return `${datePart} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+    }
+    return datePart;
+  }
+  function buildOptionMap(fieldDef) {
     const options = /* @__PURE__ */ new Map();
-    const optList = fieldDef?.k17?.k3 || fieldDef?.k18?.k3 || fieldDef?.options || [];
-    if (Array.isArray(optList)) {
-      for (const opt of optList) {
+    const candidates = [
+      fieldDef?.k17?.k3,
+      // 单选 (type 17)
+      fieldDef?.k9?.k3,
+      // 多选 (type 9)
+      fieldDef?.k18?.k3,
+      // 兼容旧版结构
+      fieldDef?.options
+    ];
+    for (const list of candidates) {
+      if (!Array.isArray(list)) continue;
+      for (const opt of list) {
         if (opt && (opt.k1 || opt.id)) {
-          options.set(opt.k1 || opt.id, opt.k2 || opt.text || opt.name || String(opt.k1 || opt.id));
+          options.set(String(opt.k1 || opt.id), opt.k2 || opt.text || opt.name || String(opt.k1 || opt.id));
         }
       }
     }
+    return options;
+  }
+  function parseComputedCacheK36(k36) {
+    if (!k36 || typeof k36.k1 !== "string" || !k36.k1.trim()) return null;
+    try {
+      const parsed = JSON.parse(k36.k1);
+      const items = Array.isArray(parsed?.data) ? parsed.data : [];
+      const texts = [];
+      let singleLink = "";
+      for (const item of items) {
+        if (item === null || item === void 0) continue;
+        if (typeof item === "string" || typeof item === "number") {
+          texts.push(String(item));
+        } else if (typeof item === "object") {
+          const t = item.text ?? item.name ?? item.title ?? item.value ?? "";
+          if (t !== "" && t !== null && t !== void 0) {
+            texts.push(String(t));
+            if (items.length === 1 && (item.link || item.url)) {
+              singleLink = String(item.link || item.url);
+            }
+          }
+        }
+      }
+      const joined = texts.join(", ").trim();
+      if (!joined) return null;
+      return singleLink ? { value: joined, text: joined, hyperlink: singleLink } : { value: joined, text: joined };
+    } catch {
+      return null;
+    }
+  }
+  function formatSmartArray(arr, typeId, options, userMap) {
+    if (!Array.isArray(arr) || arr.length === 0) return null;
+    if (typeId === 1) {
+      const text = arr.map((item) => {
+        if (item === null || item === void 0) return "";
+        if (typeof item === "string" || typeof item === "number") return String(item);
+        return String(item.k2 ?? item.text ?? item.name ?? item.title ?? "");
+      }).join("");
+      return text ? { value: text, text } : null;
+    }
+    if (typeId === 8) {
+      const links = [];
+      for (const item of arr) {
+        if (!item) continue;
+        if (typeof item === "string") {
+          links.push({ label: item, url: item });
+        } else if (typeof item === "object") {
+          const url = String(item.k3 || item.url || item.link || "").trim();
+          const label = String(item.k2 || item.text || item.name || url).trim();
+          if (label || url) links.push({ label: label || url, url });
+        }
+      }
+      if (links.length === 0) return null;
+      if (links.length === 1) {
+        const { label, url } = links[0];
+        return url ? { value: label, text: label, hyperlink: url } : { value: label, text: label };
+      }
+      const joined2 = links.map((l) => l.url && l.label !== l.url ? `${l.label} (${l.url})` : l.label).join(", ");
+      return { value: joined2, text: joined2 };
+    }
+    const parts = [];
+    for (const item of arr) {
+      if (item === null || item === void 0) continue;
+      if (typeof item === "string" || typeof item === "number") {
+        const s = String(item);
+        parts.push(options.get(s) || userMap.get(s) || s);
+      } else if (typeof item === "object") {
+        const idKey = item.k1 ? String(item.k1) : "";
+        const txt = item.text || item.k2 || item.name || item.title || item.url || item.k3 || item.link || (idKey ? options.get(idKey) || userMap.get(idKey) || idKey : "");
+        if (txt) parts.push(String(txt));
+      }
+    }
+    const joined = parts.join(", ");
+    return joined ? { value: joined, text: joined } : null;
+  }
+  function formatSmartFieldValue(rawVal, fieldDef, userMap) {
+    if (rawVal === null || rawVal === void 0) return null;
+    const options = buildOptionMap(fieldDef);
     if (typeof rawVal === "string" || typeof rawVal === "number" || typeof rawVal === "boolean") {
-      const mapped = options.get(String(rawVal));
+      if (typeof rawVal === "boolean") return { value: rawVal, text: rawVal ? "是" : "否" };
+      const mapped = options.get(String(rawVal)) || userMap.get(String(rawVal));
       if (mapped !== void 0) return { value: mapped, text: mapped };
       return { value: rawVal, text: String(rawVal) };
     }
     if (Array.isArray(rawVal)) {
-      const parts = [];
-      for (const item of rawVal) {
-        if (item === null || item === void 0) continue;
-        if (typeof item === "string" || typeof item === "number") {
-          const s = String(item);
-          parts.push(options.get(s) || userMap.get(s) || s);
-        } else if (typeof item === "object") {
-          const txt = item.text || item.k2 || item.name || item.title || item.url || item.link || (item.k1 ? options.get(item.k1) || userMap.get(item.k1) || item.k1 : "");
-          if (txt) parts.push(String(txt));
-        }
-      }
-      const joined = parts.join(", ");
-      return joined ? { value: joined, text: joined } : null;
+      return formatSmartArray(rawVal, fieldDef?.k31, options, userMap);
     }
     if (typeof rawVal === "object") {
+      const isTypedEnvelope = "k30" in rawVal || "k31" in rawVal || "k32" in rawVal || "k36" in rawVal;
+      if (rawVal.k36) {
+        const cached = parseComputedCacheK36(rawVal.k36);
+        if (cached) return cached;
+      }
+      if (isTypedEnvelope) {
+        const typeId = rawVal.k30 ?? fieldDef?.k31;
+        const payload = typeId !== void 0 ? rawVal[`k${typeId}`] : void 0;
+        if (payload === null || payload === void 0 || payload === "") return null;
+        if (typeId === 25 && typeof payload === "object") {
+          const code = payload.k2 || payload.k1 || "";
+          return code ? { value: String(code), text: String(code) } : null;
+        }
+        if (typeId === 14 && (typeof payload === "number" || typeof payload === "string" && payload.trim() !== "")) {
+          const n = Number(payload);
+          if (Number.isFinite(n)) {
+            const isPercent = fieldDef?.k14?.k1 === 0 || fieldDef?.k14?.k1 === void 0;
+            if (isPercent) {
+              return { value: n / 100, text: `${n}%`, style: { numFmt: "0%" } };
+            }
+            return { value: n, text: String(n) };
+          }
+        }
+        if (typeId === 4 || typeId === 21 || typeId === 22) {
+          const fmt = fieldDef?.[`k${typeId}`]?.k1 || fieldDef?.k4?.k1 || "";
+          const formatted = formatSmartDate(payload, fmt);
+          if (formatted) return { value: formatted, text: formatted };
+        }
+        if ((typeId === 2 || typeId === 13) && (typeof payload === "number" || typeof payload === "string")) {
+          const n = Number(payload);
+          if (Number.isFinite(n)) return { value: n, text: String(payload) };
+        }
+        if (typeId === 15 || typeId === 16) {
+          const s = String(payload).trim();
+          return s ? { value: s, text: s } : null;
+        }
+        if (typeof payload === "boolean") {
+          return { value: payload, text: payload ? "是" : "否" };
+        }
+        if (Array.isArray(payload)) {
+          return formatSmartArray(payload, typeId, options, userMap);
+        }
+        if (typeof payload === "string" || typeof payload === "number") {
+          const s = String(payload);
+          const mapped = options.get(s) || userMap.get(s);
+          if (mapped !== void 0) return { value: mapped, text: mapped };
+          return { value: payload, text: s };
+        }
+        if (typeof payload === "object") {
+          const txt = payload.k2 || payload.text || payload.name || payload.title || payload.k1 || "";
+          return txt ? { value: String(txt), text: String(txt) } : null;
+        }
+        return null;
+      }
       if (typeof rawVal.k1 === "boolean") {
         return { value: rawVal.k1, text: rawVal.k1 ? "是" : "否" };
       }
       if (rawVal.k1 !== void 0 && typeof rawVal.k1 === "number" && fieldDef?.k31 === 4) {
-        const d = new Date(rawVal.k1);
-        if (!Number.isNaN(d.getTime())) {
-          const str = d.toISOString().slice(0, 10);
-          return { value: str, text: str };
-        }
+        const formatted = formatSmartDate(rawVal.k1, fieldDef?.k4?.k1);
+        if (formatted) return { value: formatted, text: formatted };
       }
       if (Array.isArray(rawVal.k1)) {
-        return formatSmartFieldValue(rawVal.k1, fieldDef, userMap);
+        return formatSmartArray(rawVal.k1, fieldDef?.k31, options, userMap);
       }
       if (typeof rawVal.k1 === "string" || typeof rawVal.k1 === "number") {
         const s = String(rawVal.k1);
         if (fieldDef?.k31 === 4 && /^\d{12,13}$/.test(s)) {
-          const d = new Date(Number(s));
-          if (!Number.isNaN(d.getTime())) {
-            const str = d.toISOString().slice(0, 10);
-            return { value: str, text: str };
-          }
+          const formatted = formatSmartDate(s, fieldDef?.k4?.k1);
+          if (formatted) return { value: formatted, text: formatted };
         }
         const mapped = options.get(s) || userMap.get(s);
         if (mapped !== void 0) return { value: mapped, text: mapped };
@@ -2400,13 +2547,12 @@
       if (rawVal.value !== void 0) {
         return formatSmartFieldValue(rawVal.value, fieldDef, userMap);
       }
-      const values = Object.values(rawVal).filter((v) => typeof v === "string" || typeof v === "number");
-      if (values.length > 0) {
-        const joined = values.join(" ");
-        return { value: joined, text: joined };
-      }
     }
     return null;
+  }
+  function filterSmartSheetHeaders(headerList) {
+    if (!Array.isArray(headerList)) return [];
+    return headerList.filter((h) => h && !h.hidden && (!h.type || h.type === "smartsheet"));
   }
   function parseSmartSheetPayload(jsonText, fallbackName = "智能表") {
     const packets = JSON.parse(jsonText);
@@ -2512,30 +2658,45 @@
     const cv = win.clientVars || {};
     const ccv = cv.collab_client_vars || {};
     const headerList = ccv.header?.[0]?.d || [];
-    const activeTabId = params.tab || headerList[0]?.id || "";
+    const dataHeaders = filterSmartSheetHeaders(headerList);
+    const activeTabId = params.tab || dataHeaders[0]?.id || headerList[0]?.id || "";
     const sheets = [];
-    if (headerList.length > 0) {
-      const targets = exportAll ? headerList.filter((h) => !h.hidden) : headerList.filter((h) => h.id === activeTabId);
-      const listToExport = targets.length > 0 ? targets : [headerList[0]];
-      log(`检测到智能表格，共 ${headerList.length} 张子表，本次导出 ${listToExport.length} 张`);
+    if (dataHeaders.length > 0) {
+      const targets = exportAll ? dataHeaders : dataHeaders.filter((h) => h.id === activeTabId);
+      const listToExport = targets.length > 0 ? targets : [dataHeaders[0]];
+      log(`检测到智能表格，共 ${dataHeaders.length} 张数据子表（总标签 ${headerList.length}），本次导出 ${listToExport.length} 张`);
       for (const tabInfo of listToExport) {
         const tabId = tabInfo.id;
-        const tabName = tabInfo.name || tabId;
+        const tabName = tabInfo.name || tabInfo.title || tabId;
         onProgress?.(`正在解析子表「${tabName}」...`);
-        let b64 = "";
+        let parsedSheet = null;
         if (tabId === activeTabId && Array.isArray(ccv.initialAttributedText?.text)) {
-          b64 = ccv.initialAttributedText.text[0]?.smartsheet || "";
+          const inlineB64 = ccv.initialAttributedText.text[0]?.smartsheet || "";
+          if (inlineB64) {
+            try {
+              const jsonText = await inflateBase64Zlib(inlineB64);
+              const candidate = parseSmartSheetPayload(jsonText, tabName);
+              if (!candidate.id || candidate.id === "smartsheet" || candidate.id === tabId) {
+                parsedSheet = candidate;
+              }
+            } catch (e) {
+              warn(`解析内联智能表子表 ${tabName} 失败，改走接口拉取`, e);
+            }
+          }
         }
-        if (!b64) {
+        if (!parsedSheet) {
           try {
-            b64 = await fetchSmartSheetTabBase64(params, tabId);
+            const b64 = await fetchSmartSheetTabBase64(params, tabId);
+            if (b64) {
+              const jsonText = await inflateBase64Zlib(b64);
+              parsedSheet = parseSmartSheetPayload(jsonText, tabName);
+            }
           } catch (e) {
             warn(`拉取智能表子表 ${tabName} 失败`, e);
           }
         }
-        if (b64) {
-          const jsonText = await inflateBase64Zlib(b64);
-          sheets.push(parseSmartSheetPayload(jsonText, tabName));
+        if (parsedSheet) {
+          sheets.push(parsedSheet);
         }
       }
     } else {
@@ -2562,29 +2723,34 @@
   }
 
   // src/adapters/slide.js
-  function collectSlideElements(node, acc) {
+  function parseFontSizePx(node) {
+    if (Number(node?.fontSize) > 0) return Number(node.fontSize);
+    if (Number(node?.style?.fontSize) > 0) return Number(node.style.fontSize);
+    if (typeof node?.font === "string") {
+      const m = node.font.match(/(\d+(?:\.\d+)?)px/i);
+      if (m) return Number(m[1]);
+    }
+    return 0;
+  }
+  function collectSlideElements(node, acc, offsetX = 0, offsetY = 0) {
     if (!node || typeof node !== "object") return;
     if (Array.isArray(node)) {
-      for (const item of node) collectSlideElements(item, acc);
+      for (const item of node) collectSlideElements(item, acc, offsetX, offsetY);
       return;
     }
-    const directText = typeof node.text === "string" && node.text || typeof node.content === "string" && node.content || typeof node.str === "string" && node.str || (typeof node.value === "string" && node.type && /text|run|span|char/i.test(String(node.type)) ? node.value : "");
-    if (directText && directText.trim()) {
-      const fontSize = Number(node.fontSize || node.style?.fontSize || node.size || 0);
-      acc.textNodes.push({ text: directText.trim(), fontSize });
+    const tx = offsetX + Number(node.transform?.tx || 0);
+    const ty = offsetY + Number(node.transform?.ty || 0);
+    const directText = typeof node.content === "string" && node.content || typeof node.text === "string" && node.text || typeof node.str === "string" && node.str || "";
+    if (directText && directText.length > 0) {
+      const fontSize = parseFontSizePx(node);
+      acc.runs.push({ text: directText, fontSize, tx, ty });
     }
     if (Array.isArray(node.paragraphs)) {
       for (const p of node.paragraphs) {
-        const line = [];
         const runs = p.runs || p.children || p.spans || [];
-        for (const r of runs) {
-          const t = r?.text || r?.content || r?.value || "";
-          if (t) line.push(t);
-        }
-        const joined = line.join("").trim();
-        if (joined) {
-          const fs = Number(runs[0]?.fontSize || p.fontSize || 0);
-          acc.textNodes.push({ text: joined, fontSize: fs });
+        const line = runs.map((r) => r?.text || r?.content || r?.value || "").join("").trim();
+        if (line) {
+          acc.runs.push({ text: line, fontSize: parseFontSizePx(runs[0] || p), tx, ty });
         }
       }
     }
@@ -2597,9 +2763,9 @@
       const tbl = [];
       for (const r of node.rows) {
         const cells = (r.cells || r || []).map((c) => {
-          const sub = { textNodes: [], images: [], seenImgs: /* @__PURE__ */ new Set(), tables: [] };
+          const sub = { runs: [], images: [], seenImgs: /* @__PURE__ */ new Set(), tables: [] };
           collectSlideElements(c, sub);
-          return sub.textNodes.map((x) => x.text).join(" ").trim();
+          return mergeRunsIntoLines(sub.runs).map((l) => l.text).join(" ").trim();
         });
         if (cells.some(Boolean)) tbl.push(cells);
       }
@@ -2609,8 +2775,62 @@
       }
     }
     for (const key of ["children", "items", "elements", "shapes", "layers", "body", "textBody"]) {
-      if (node[key]) collectSlideElements(node[key], acc);
+      if (node[key]) collectSlideElements(node[key], acc, tx, ty);
     }
+  }
+  function mergeRunsIntoLines(runs) {
+    if (!Array.isArray(runs) || runs.length === 0) return [];
+    const sorted = [...runs].sort((a, b) => a.ty - b.ty || a.tx - b.tx);
+    const grouped = [];
+    for (const r of sorted) {
+      const tol = Math.max(8, (r.fontSize || 24) * 0.35);
+      const last = grouped[grouped.length - 1];
+      if (last && Math.abs(r.ty - last.ty) <= tol) {
+        last.runs.push(r);
+        if (r.fontSize > last.fontSize) last.fontSize = r.fontSize;
+      } else {
+        grouped.push({ ty: r.ty, fontSize: r.fontSize || 0, runs: [r] });
+      }
+    }
+    return grouped.map((g) => {
+      g.runs.sort((a, b) => a.tx - b.tx);
+      const text = g.runs.map((x) => x.text).join("").replace(/\s+/g, " ").trim();
+      return { text, fontSize: g.fontSize, ty: g.ty };
+    }).filter((l) => l.text.length > 0);
+  }
+  function parseSlidePageData(pageData, index) {
+    const acc = { runs: [], images: [], seenImgs: /* @__PURE__ */ new Set(), tables: [] };
+    collectSlideElements(pageData, acc);
+    const lines = mergeRunsIntoLines(acc.runs);
+    let slideTitle = "";
+    let bodyLines = [];
+    if (lines.length > 0) {
+      const maxFont = Math.max(...lines.map((l) => l.fontSize));
+      if (maxFont > 0) {
+        const titleParts = [];
+        let titleFinished = false;
+        for (const ln of lines) {
+          if (!titleFinished && ln.fontSize >= maxFont * 0.9) {
+            titleParts.push(ln.text);
+          } else {
+            if (titleParts.length > 0) titleFinished = true;
+            bodyLines.push(ln.text);
+          }
+        }
+        slideTitle = titleParts.join(" ").replace(/\s+/g, " ").trim();
+      } else {
+        slideTitle = lines[0].text;
+        bodyLines = lines.slice(1).map((l) => l.text);
+      }
+    }
+    return {
+      index,
+      title: slideTitle || `第 ${index} 页`,
+      texts: bodyLines,
+      notes: pageData?.notes || pageData?.noteText || "",
+      images: acc.images,
+      tables: acc.tables
+    };
   }
   async function extractSlide({ onProgress } = {}) {
     const win = getPageWindow();
@@ -2623,29 +2843,10 @@
     if (renderList.length > 0) {
       log(`从 renderData 读取到 ${renderList.length} 页幻灯片`);
       renderList.forEach((pageData, idx) => {
-        const acc = { textNodes: [], images: [], seenImgs: /* @__PURE__ */ new Set(), tables: [] };
-        collectSlideElements(pageData, acc);
-        const uniqueTexts = [];
-        for (const tn of acc.textNodes) {
-          if (!uniqueTexts.includes(tn.text)) uniqueTexts.push(tn.text);
-        }
-        let slideTitle = "";
-        if (acc.textNodes.length > 0) {
-          const sortedBySize = [...acc.textNodes].sort((a, b) => b.fontSize - a.fontSize);
-          slideTitle = sortedBySize[0].fontSize > 0 ? sortedBySize[0].text : uniqueTexts[0];
-        }
-        const bodyTexts = uniqueTexts.filter((t) => t !== slideTitle);
-        slides.push({
-          index: idx + 1,
-          title: slideTitle || `第 ${idx + 1} 页`,
-          texts: bodyTexts,
-          notes: pageData.notes || pageData.noteText || "",
-          images: acc.images,
-          tables: acc.tables
-        });
+        slides.push(parseSlidePageData(pageData, idx + 1));
       });
     }
-    if (slides.length === 0 || slides.every((s) => s.texts.length === 0 && s.images.length === 0 && s.title.startsWith("第 "))) {
+    if (slides.length === 0 || slides.every((s) => s.texts.length === 0 && s.images.length === 0 && s.title === `第 ${s.index} 页`)) {
       const domSlides = [];
       const slideEls = document.querySelectorAll('[class*="slide-item"], [class*="slide-page"], [class*="canvas-slide"], .slide-container');
       slideEls.forEach((el, idx) => {
@@ -2686,12 +2887,40 @@
   }
 
   // src/adapters/board.js
+  function extractEditableDocsText(editableDocs) {
+    if (!editableDocs || typeof editableDocs !== "object") return "";
+    const docs = editableDocs.docs || editableDocs;
+    const lines = [];
+    const collectPara = (para) => {
+      if (!para || typeof para !== "object") return;
+      if (Array.isArray(para)) {
+        for (const p of para) collectPara(p);
+        return;
+      }
+      if (Array.isArray(para.nodes)) {
+        const joined = para.nodes.map((n) => typeof n?.text === "string" ? n.text : "").join("");
+        if (joined.trim()) lines.push(joined.trim());
+      } else if (typeof para.text === "string" && para.text.trim()) {
+        lines.push(para.text.trim());
+      }
+    };
+    if (docs.paragraph) collectPara(docs.paragraph);
+    if (docs.paragraphs) collectPara(docs.paragraphs);
+    if (Array.isArray(docs.nodes)) collectPara(docs);
+    return lines.join("\n").trim();
+  }
   function extractNodeText(node) {
     if (!node || typeof node !== "object") return "";
+    if (node.editableDocs) {
+      const edText = extractEditableDocsText(node.editableDocs);
+      if (edText) return edText;
+    }
     if (typeof node.text === "string") return node.text.trim();
     if (typeof node.label === "string") return node.label.trim();
     if (typeof node.title === "string") return node.title.trim();
-    if (typeof node.name === "string" && !/^(node|shape|rect|group|container|frame|mind)_?\d*$/i.test(node.name)) {
+    if (typeof node.name === "string" && !/^(node|shape|rect|group|container|frame|mind|textgraphics|pathtext|sticknote|connectline|artboard|bitmap|pen|\*|图片|画板|页面)_?\d*$/i.test(
+      node.name.trim()
+    )) {
       return node.name.trim();
     }
     if (node.text && typeof node.text === "object") {
@@ -2714,10 +2943,11 @@
       if (!rn || typeof rn !== "object") continue;
       const id = String(rn.id || rn.nodeId || rn.key || `n_${nodes.length}`);
       const type = String(rn.type || rn.nodeType || rn.shape || "node").toLowerCase();
-      if (type.includes("connector") || type.includes("edge") || type.includes("line") || rn.source && rn.target) {
-        const from = String(rn.source?.id || rn.source || rn.from || rn.startNodeId || "");
-        const to = String(rn.target?.id || rn.target || rn.to || rn.endNodeId || "");
-        if (from || to) {
+      if (type === "pen") continue;
+      if (type.includes("connector") || type.includes("connectline") || type.includes("edge") || type === "line" || rn.source && rn.target || rn.start?.tId && rn.end?.tId) {
+        const from = String(rn.start?.tId || rn.source?.id || rn.source || rn.from || rn.startNodeId || "");
+        const to = String(rn.end?.tId || rn.target?.id || rn.target || rn.to || rn.endNodeId || "");
+        if (from && to && from !== to) {
           edges.push({ from, to, label: extractNodeText(rn) });
         }
         continue;
@@ -2726,18 +2956,34 @@
       if (typeof imgUrl === "string" && imgUrl.startsWith("http")) {
         images.push({ url: imgUrl, alt: extractNodeText(rn) || "board-image" });
       }
+      if (type === "bitmap" && !imgUrl) continue;
       const text = extractNodeText(rn);
-      const parentId = rn.parentId || rn.parent || rn.pid || null;
+      const rawParent = rn.parentMindMapId || rn.parentId || rn.parent || rn.pid || null;
+      const childList = [];
+      if (Array.isArray(rn.children)) {
+        for (const c of rn.children) {
+          const cid = typeof c === "string" ? c : c?.id;
+          if (cid) childList.push(String(cid));
+        }
+      }
+      for (const arrKey of ["frontNodes", "endNodes"]) {
+        if (Array.isArray(rn[arrKey])) {
+          for (const c of rn[arrKey]) {
+            const cid = typeof c === "string" ? c : c?.id || c?.tId;
+            if (cid && !childList.includes(String(cid))) childList.push(String(cid));
+          }
+        }
+      }
       const item = {
         id,
         type,
         text,
-        parentId: parentId ? String(parentId) : null,
-        childrenIds: Array.isArray(rn.children) ? rn.children.map((c) => typeof c === "string" ? c : c?.id).filter(Boolean) : [],
-        x: Number(rn.x ?? rn.position?.x ?? 0),
-        y: Number(rn.y ?? rn.position?.y ?? 0),
-        w: Number(rn.width ?? rn.w ?? 0),
-        h: Number(rn.height ?? rn.h ?? 0)
+        parentId: rawParent ? String(rawParent) : null,
+        childrenIds: childList,
+        x: Number(rn.frame?.x ?? rn.x ?? rn.position?.x ?? 0),
+        y: Number(rn.frame?.y ?? rn.y ?? rn.position?.y ?? 0),
+        w: Number(rn.frame?.width ?? rn.width ?? rn.w ?? 0),
+        h: Number(rn.frame?.height ?? rn.height ?? rn.h ?? 0)
       };
       byId.set(id, item);
       nodes.push(item);
@@ -2752,7 +2998,8 @@
     const childrenMap = /* @__PURE__ */ new Map();
     const hasParent = /* @__PURE__ */ new Set();
     for (const n of nodes) {
-      if (n.parentId && byId.has(n.parentId) && n.parentId !== n.id) {
+      const parentNode = n.parentId ? byId.get(n.parentId) : null;
+      if (parentNode && n.parentId !== n.id && (parentNode.text || parentNode.type === "artboard")) {
         if (!childrenMap.has(n.parentId)) childrenMap.set(n.parentId, []);
         childrenMap.get(n.parentId).push(n.id);
         hasParent.add(n.id);
@@ -2765,13 +3012,11 @@
         }
       }
     }
-    if (hasParent.size === 0 && edges.length > 0) {
-      for (const e of edges) {
-        if (byId.has(e.from) && byId.has(e.to) && e.from !== e.to && !hasParent.has(e.to)) {
-          if (!childrenMap.has(e.from)) childrenMap.set(e.from, []);
-          childrenMap.get(e.from).push(e.to);
-          hasParent.add(e.to);
-        }
+    for (const e of edges) {
+      if (byId.has(e.from) && byId.has(e.to) && e.from !== e.to && !hasParent.has(e.to)) {
+        if (!childrenMap.has(e.from)) childrenMap.set(e.from, []);
+        if (!childrenMap.get(e.from).includes(e.to)) childrenMap.get(e.from).push(e.to);
+        hasParent.add(e.to);
       }
     }
     const visited = /* @__PURE__ */ new Set();
@@ -2780,13 +3025,15 @@
       visited.add(id);
       const n = byId.get(id);
       if (!n) return null;
-      const kids = (childrenMap.get(id) || []).map(toTree).filter(Boolean);
+      const kids = (childrenMap.get(id) || []).map((cid) => byId.get(cid)).filter(Boolean).sort((a, b) => a.y - b.y || a.x - b.x).map((child) => toTree(child.id)).filter(Boolean);
       if (!n.text && kids.length === 0) return null;
-      return { id: n.id, text: n.text || `[${n.type}]`, children: kids };
+      if (!n.text && kids.length === 1) return kids[0];
+      return { id: n.id, text: n.text || (n.type === "artboard" ? "画板分区" : `[${n.type}]`), children: kids };
     };
-    const roots = nodes.filter((n) => !hasParent.has(n.id));
+    const roots = nodes.filter((n) => !hasParent.has(n.id)).sort((a, b) => a.y - b.y || a.x - b.x);
     const trees = roots.map((r) => toTree(r.id)).filter(Boolean);
-    return { trees, nodes, edges, images };
+    const validEdges = edges.filter((e) => byId.get(e.from)?.text && byId.get(e.to)?.text);
+    return { trees, nodes: nodes.filter((n) => n.text), edges: validEdges, images };
   }
   function capturePageSvg() {
     const svgs = [...document.querySelectorAll("svg")];
@@ -2817,19 +3064,36 @@
     if (win.__board) {
       try {
         const b = win.__board;
-        const rawPages = b.getPages?.() || {};
-        const pageList = Array.isArray(rawPages) ? rawPages : Object.entries(rawPages).map(([id, info]) => ({ id, name: info?.name || info?.title || id }));
-        const activeId = b.getActivePageId?.() || pageList[0]?.id || "page1";
-        const rawNodes = b.getNodes?.() || [];
-        const built = buildBoardTrees(Array.isArray(rawNodes) ? rawNodes : Object.values(rawNodes || {}));
-        const activePageInfo = pageList.find((p) => p.id === activeId);
-        pages.push({
-          id: activeId,
-          name: activePageInfo?.name || params.title || "画布 1",
-          ...built,
-          svg: capturePageSvg()
-        });
-        log(`从 __board 提取到 ${built.nodes.length} 个节点, ${built.edges.length} 条连线`);
+        const model = b.getBehaviorAPI?.()?.exportModelAsObject?.();
+        if (model && Array.isArray(model.pages) && model.pages.length > 0) {
+          const allNodes = Array.isArray(model.nodes) ? model.nodes : Object.values(model.nodes || {});
+          for (const p of model.pages) {
+            const pid = p.id || p.pageId || "page1";
+            const pageNodes = model.pages.length === 1 ? allNodes : allNodes.filter((n) => !n.pageId || n.pageId === pid || n.parentPageId === pid);
+            const built = buildBoardTrees(pageNodes);
+            pages.push({
+              id: pid,
+              name: p.name || p.title || pid,
+              ...built,
+              svg: pages.length === 0 ? capturePageSvg() : ""
+            });
+          }
+          log(`从 __board.exportModelAsObject 提取到 ${pages.length} 页, ${allNodes.length} 个节点`);
+        } else {
+          const rawPages = b.getPages?.() || {};
+          const pageList = Array.isArray(rawPages) ? rawPages : Object.entries(rawPages).map(([id, info]) => ({ id, name: info?.name || info?.title || id }));
+          const activeId = b.getActivePageId?.() || pageList[0]?.id || "page1";
+          const rawNodes = b.getNodes?.() || [];
+          const built = buildBoardTrees(Array.isArray(rawNodes) ? rawNodes : Object.values(rawNodes || {}));
+          const activePageInfo = pageList.find((p) => p.id === activeId);
+          pages.push({
+            id: activeId,
+            name: activePageInfo?.name || params.title || "画布 1",
+            ...built,
+            svg: capturePageSvg()
+          });
+          log(`从 __board 提取到 ${built.nodes.length} 个节点, ${built.edges.length} 条连线`);
+        }
       } catch (e) {
         warn("__board 内存提取失败，尝试接口兜底", e);
       }
@@ -2895,12 +3159,15 @@
 
   // src/adapters/form.js
   var QUESTION_TYPE_MAP = {
+    simple: "单行文本",
     text: "单行文本",
     textarea: "多行文本",
     radio: "单选题",
     checkbox: "多选题",
     select: "下拉选择",
+    dropdown: "下拉选择",
     date: "日期",
+    datetime: "日期时间",
     time: "时间",
     number: "数字",
     phone: "手机号",
@@ -2909,12 +3176,31 @@
     file: "文件上传",
     location: "地理位置",
     matrix: "矩阵题",
-    score: "评分"
+    score: "评分",
+    rating: "评分",
+    scale: "量表"
   };
+  function parseQQFormPayload(formInfo) {
+    const textCandidates = [
+      formInfo?.data?.initialAttributedText?.text,
+      formInfo?.initialAttributedText?.text,
+      formInfo?.data?.formData
+    ];
+    for (const raw of textCandidates) {
+      if (typeof raw === "string" && raw.trim().startsWith("{")) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && Array.isArray(parsed.questions)) return parsed;
+        } catch (_) {
+        }
+      }
+    }
+    return null;
+  }
   function findQuestionsArray(obj, depth = 0) {
     if (!obj || typeof obj !== "object" || depth > 5) return null;
     if (Array.isArray(obj)) {
-      if (obj.length > 0 && obj.some((x) => x && typeof x === "object" && (x.title || x.questionTitle || x.label || x.question_title))) {
+      if (obj.length > 0 && obj.some((x) => x && typeof x === "object" && (x.title !== void 0 || x.questionTitle || x.label || x.question_title))) {
         return obj;
       }
       return null;
@@ -2923,7 +3209,13 @@
       if (Array.isArray(obj[key]) && obj[key].length > 0) return obj[key];
     }
     for (const val of Object.values(obj)) {
-      if (val && typeof val === "object") {
+      if (typeof val === "string" && val.includes('"questions"') && val.trim().startsWith("{")) {
+        try {
+          const parsed = JSON.parse(val);
+          if (Array.isArray(parsed?.questions) && parsed.questions.length > 0) return parsed.questions;
+        } catch (_) {
+        }
+      } else if (val && typeof val === "object") {
         const found = findQuestionsArray(val, depth + 1);
         if (found) return found;
       }
@@ -2998,37 +3290,39 @@
         rawData: wecomForm.raw
       };
     }
-    const formInfo = win.preData?.formInfo || win.tempData?.formInfo || win.preData?.editFormInfo || null;
+    const formInfo = win.preData?.formInfo || win.preData?.editFormInfo || win.tempData?.formInfo || null;
+    const parsedQQForm = parseQQFormPayload(formInfo);
     const blocks = [];
-    const rawQuestions = findQuestionsArray(formInfo) || [];
-    const formTitle = formInfo?.data?.title || formInfo?.title || document.querySelector('[class*="form-title"], h1, input[placeholder*="标题"]')?.textContent?.trim() || params.title;
-    const formDesc = formInfo?.data?.description || formInfo?.description || document.querySelector('[class*="form-desc"], [class*="form-subtitle"]')?.textContent?.trim() || "";
+    const rawQuestions = parsedQQForm?.questions || findQuestionsArray(formInfo) || [];
+    const formTitle = parsedQQForm?.title || parsedQQForm?.formName || formInfo?.data?.title || formInfo?.title || document.querySelector('[class*="form-title"], h1, input[placeholder*="标题"]')?.textContent?.trim() || params.title;
+    const formDesc = parsedQQForm?.subtitle || formInfo?.data?.description || formInfo?.description || document.querySelector('[class*="form-desc"], [class*="form-subtitle"]')?.textContent?.trim() || "";
     if (formDesc) {
       blocks.push({ type: "blockquote", spans: [{ text: formDesc }] });
     }
     if (rawQuestions.length > 0) {
       log(`从 formInfo 提取到 ${rawQuestions.length} 道收集表题目`);
       rawQuestions.forEach((q, idx) => {
-        const qTitle = q.title || q.questionTitle || q.question_title || q.label || `题目 ${idx + 1}`;
+        const qTitle = (q.title || q.questionTitle || q.question_title || q.label || "").trim() || `未命名题目 ${idx + 1}`;
         const qTypeRaw = String(q.type || q.questionType || "").toLowerCase();
         const qType = QUESTION_TYPE_MAP[qTypeRaw] || qTypeRaw || "题目";
-        const required = q.required || q.isRequired ? "（必填）" : "";
+        const required = Boolean(q.required || q.isRequired || q.toggle?.required) ? "（必填）" : "";
         blocks.push({
           type: "heading",
           level: 3,
           spans: [{ text: `${idx + 1}. ${qTitle} [${qType}]${required}` }]
         });
-        if (q.description || q.remark || q.tip) {
-          blocks.push({ type: "paragraph", spans: [{ text: String(q.description || q.remark || q.tip) }] });
+        const sub = q.subtitle || q.description || q.remark || q.tip || "";
+        if (sub) {
+          blocks.push({ type: "paragraph", spans: [{ text: String(sub) }] });
         }
-        const opts = q.options || q.choices || q.optionList || [];
+        const opts = q.qdata?.options || q.options || q.choices || q.optionList || [];
         if (Array.isArray(opts)) {
-          for (const opt of opts) {
-            const text = typeof opt === "string" ? opt : opt?.label || opt?.text || opt?.title || opt?.value || "";
+          opts.forEach((opt, optIdx) => {
+            const text = typeof opt === "string" ? opt : (opt?.label || opt?.text || opt?.title || opt?.value || "").trim() || `选项 ${optIdx + 1}`;
             if (text) {
               blocks.push({ type: "list_item", ordered: false, indent: 0, spans: [{ text: String(text) }] });
             }
-          }
+          });
         }
       });
     } else {
@@ -3124,7 +3418,27 @@
     const params = extractDocParams();
     onProgress?.("正在提取 Markdown 源码...");
     let mdText = "";
-    if (typeof win.MarkdownDB?.clientMarkdownText === "string" && win.MarkdownDB.clientMarkdownText.length > 0) {
+    try {
+      const cm5El = document.querySelector(".CodeMirror");
+      if (cm5El && cm5El.CodeMirror && typeof cm5El.CodeMirror.getValue === "function") {
+        const val = cm5El.CodeMirror.getValue();
+        if (typeof val === "string" && val.length > 0) {
+          mdText = val;
+          log(`从 CodeMirror 5 实例直接读取到 ${mdText.length} 字符`);
+        }
+      }
+      if (!mdText) {
+        const cm6El = document.querySelector(".cm-content");
+        const docStr = cm6El?.cmView?.view?.state?.doc?.toString?.();
+        if (typeof docStr === "string" && docStr.length > 0) {
+          mdText = docStr;
+          log(`从 CodeMirror 6 实例直接读取到 ${mdText.length} 字符`);
+        }
+      }
+    } catch (e) {
+      warn("CodeMirror 实例读取失败", e);
+    }
+    if (!mdText && typeof win.MarkdownDB?.clientMarkdownText === "string" && win.MarkdownDB.clientMarkdownText.length > 0) {
       mdText = win.MarkdownDB.clientMarkdownText;
       log(`从 MarkdownDB 直接读取到 ${mdText.length} 字符`);
     }
@@ -3144,9 +3458,12 @@
       }
     }
     if (!mdText) {
-      const editorEl = document.querySelector('.cm-content, .CodeMirror-code, textarea, [class*="markdown-preview"], main');
-      if (editorEl) {
-        mdText = editorEl.value !== void 0 ? editorEl.value : editorEl.innerText || "";
+      const textareas = [...document.querySelectorAll("textarea")].filter((t) => (t.value || "").trim().length > 0);
+      if (textareas.length > 0) {
+        mdText = textareas[0].value;
+      } else {
+        const editorEl = document.querySelector('.cm-content, .CodeMirror-code, [class*="markdown-preview"], main');
+        if (editorEl) mdText = editorEl.innerText || "";
       }
     }
     const images = [];
@@ -3227,7 +3544,8 @@
       { id: "json", label: "JSON 记录 (.json)", desc: "结构化字段名-值对象数组，便于程序处理" }
     ],
     [DOC_TYPES.SLIDE]: [
-      { id: "md", label: "Markdown 大纲 (.md)", desc: "按页整理每页标题、要点、表格与配图", badge: "推荐" },
+      { id: "pptx", label: "PowerPoint (.pptx)", desc: "原生 PPTX 演示文稿，按页还原标题与正文要点", badge: "原生" },
+      { id: "md", label: "Markdown 大纲 (.md)", desc: "按页整理每页标题、要点、表格与配图", badge: "常用" },
       { id: "html", label: "HTML 演示讲义 (.html)", desc: "分页卡片排版，支持浏览器打印 PDF" },
       { id: "txt", label: "纯文本 (.txt)", desc: "逐页纯文字提纲" },
       { id: "json", label: "JSON 结构 (.json)", desc: "完整分页文本与图片清单" }
@@ -3331,7 +3649,10 @@
   async function copyToClipboard(text) {
     if (navigator.clipboard && window.isSecureContext) {
       try {
-        await navigator.clipboard.writeText(text);
+        await Promise.race([
+          navigator.clipboard.writeText(text),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("clipboard timeout")), 1500))
+        ]);
         return true;
       } catch (_) {
       }
@@ -4244,6 +4565,177 @@ ${cards}
 </html>`;
   }
 
+  // src/core/pptx.js
+  function buildSlideXml(slide) {
+    const titleText = String(slide.title || `第 ${slide.index || 1} 页`);
+    const bodyLines = [...slide.texts || []];
+    for (const tbl of slide.tables || []) {
+      for (const row of tbl) {
+        const line = row.filter(Boolean).join(" | ");
+        if (line) bodyLines.push(line);
+      }
+    }
+    const bodyParas = (bodyLines.length > 0 ? bodyLines : [""]).map((line) => {
+      const pPr = line ? '<a:pPr marL="228600" indent="-228600"><a:buChar char="•"/></a:pPr>' : "<a:pPr><a:buNone/></a:pPr>";
+      return `<a:p>${pPr}<a:r><a:rPr lang="zh-CN" sz="2000" dirty="0"><a:solidFill><a:srgbClr val="334155"/></a:solidFill><a:latin typeface="Calibri"/><a:ea typeface="Microsoft YaHei"/></a:rPr><a:t>${escapeXml(line)}</a:t></a:r></a:p>`;
+    }).join("");
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:bg><p:bgPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>
+    <p:spTree>
+      <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+      <p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="685800" y="457200"/><a:ext cx="10820400" cy="1143000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square"/>
+          <a:lstStyle/>
+          <a:p><a:r><a:rPr lang="zh-CN" sz="3200" b="1" dirty="0"><a:solidFill><a:srgbClr val="0F172A"/></a:solidFill><a:latin typeface="Calibri"/><a:ea typeface="Microsoft YaHei"/></a:rPr><a:t>${escapeXml(titleText)}</a:t></a:r></a:p>
+        </p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="3" name="Content"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
+        <p:spPr><a:xfrm><a:off x="685800" y="1752600"/><a:ext cx="10820400" cy="4572000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>
+        <p:txBody>
+          <a:bodyPr wrap="square"/>
+          <a:lstStyle/>
+          ${bodyParas}
+        </p:txBody>
+      </p:sp>
+    </p:spTree>
+  </p:cSld>
+</p:sld>`;
+  }
+  function buildPptx(ir) {
+    const slides = ir.slides && ir.slides.length > 0 ? ir.slides : [{ index: 1, title: ir.title || "幻灯片", texts: [] }];
+    const zipEntries = [];
+    const slideOverrides = [];
+    const sldIdLst = [];
+    const presRels = [
+      '<Relationship Id="rIdMaster" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>',
+      '<Relationship Id="rIdTheme" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>'
+    ];
+    slides.forEach((s, i) => {
+      const num = i + 1;
+      zipEntries.push({ name: `ppt/slides/slide${num}.xml`, data: buildSlideXml(s) });
+      zipEntries.push({
+        name: `ppt/slides/_rels/slide${num}.xml.rels`,
+        data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdLayout" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+</Relationships>`
+      });
+      slideOverrides.push(
+        `<Override PartName="/ppt/slides/slide${num}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>`
+      );
+      sldIdLst.push(`<p:sldId id="${256 + i}" r:id="rIdSlide${num}"/>`);
+      presRels.push(
+        `<Relationship Id="rIdSlide${num}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${num}.xml"/>`
+      );
+    });
+    const slideLayoutXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="blank">
+  <p:cSld name="Blank"><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld>
+</p:sldLayout>`;
+    const slideLayoutRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdMaster" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+</Relationships>`;
+    const slideMasterXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld>
+  <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
+  <p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rIdLayout1"/></p:sldLayoutIdLst>
+</p:sldMaster>`;
+    const slideMasterRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdLayout1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+  <Relationship Id="rIdTheme" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
+</Relationships>`;
+    const themeXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Office Theme">
+  <a:themeElements>
+    <a:clrScheme name="Office">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="1F2937"/></a:dk2>
+      <a:lt2><a:srgbClr val="F8FAFC"/></a:lt2>
+      <a:accent1><a:srgbClr val="07C160"/></a:accent1>
+      <a:accent2><a:srgbClr val="2563EB"/></a:accent2>
+      <a:accent3><a:srgbClr val="F59E0B"/></a:accent3>
+      <a:accent4><a:srgbClr val="EF4444"/></a:accent4>
+      <a:accent5><a:srgbClr val="8B5CF6"/></a:accent5>
+      <a:accent6><a:srgbClr val="06B6D4"/></a:accent6>
+      <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+      <a:folHlink><a:srgbClr val="954F72"/></a:folHlink>
+    </a:clrScheme>
+    <a:fontScheme name="Office">
+      <a:majorFont><a:latin typeface="Calibri"/><a:ea typeface="Microsoft YaHei"/><a:cs typeface=""/></a:majorFont>
+      <a:minorFont><a:latin typeface="Calibri"/><a:ea typeface="Microsoft YaHei"/><a:cs typeface=""/></a:minorFont>
+    </a:fontScheme>
+    <a:fmtScheme name="Office">
+      <a:fillStyleLst>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+      </a:fillStyleLst>
+      <a:lnStyleLst>
+        <a:ln w="9525"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+        <a:ln w="19050"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+        <a:ln w="28575"><a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:ln>
+      </a:lnStyleLst>
+      <a:effectStyleLst>
+        <a:effectStyle><a:effectLst/></a:effectStyle>
+        <a:effectStyle><a:effectLst/></a:effectStyle>
+        <a:effectStyle><a:effectLst/></a:effectStyle>
+      </a:effectStyleLst>
+      <a:bgFillStyleLst>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+        <a:solidFill><a:schemeClr val="phClr"/></a:solidFill>
+      </a:bgFillStyleLst>
+    </a:fmtScheme>
+  </a:themeElements>
+</a:theme>`;
+    const presentationXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rIdMaster"/></p:sldMasterIdLst>
+  <p:sldIdLst>${sldIdLst.join("")}</p:sldIdLst>
+  <p:sldSz cx="12192000" cy="6858000"/>
+  <p:notesSz cx="6858000" cy="9144000"/>
+</p:presentation>`;
+    const presentationRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${presRels.join("")}</Relationships>`;
+    const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+</Relationships>`;
+    const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+  <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
+  <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
+  <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
+  ${slideOverrides.join("")}
+</Types>`;
+    zipEntries.push(
+      { name: "[Content_Types].xml", data: contentTypes },
+      { name: "_rels/.rels", data: rootRels },
+      { name: "ppt/presentation.xml", data: presentationXml },
+      { name: "ppt/_rels/presentation.xml.rels", data: presentationRels },
+      { name: "ppt/slideMasters/slideMaster1.xml", data: slideMasterXml },
+      { name: "ppt/slideMasters/_rels/slideMaster1.xml.rels", data: slideMasterRels },
+      { name: "ppt/slideLayouts/slideLayout1.xml", data: slideLayoutXml },
+      { name: "ppt/slideLayouts/_rels/slideLayout1.xml.rels", data: slideLayoutRels },
+      { name: "ppt/theme/theme1.xml", data: themeXml }
+    );
+    return buildZip(zipEntries);
+  }
+
   // src/exporters/mindboard.js
   function renderTreeToMd(node, depth = 0, lines = []) {
     const indent = "  ".repeat(depth);
@@ -4405,7 +4897,17 @@ ${p.text || "（无可选文字）"}`).join("\n\n") + "\n";
         throw new Error(`PDF 不支持导出为 "${format}"，可选格式：pdf / md / txt`);
       }
     } else if (ir.kind === "slide") {
-      if (format === "html") {
+      if (format === "pptx") {
+        const bytes = buildPptx(ir);
+        filename = `${safeName}.pptx`;
+        downloadBlob(
+          new Blob([bytes], {
+            type: "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+          }),
+          filename
+        );
+        summary = `已导出 ${ir.slides.length} 页 PowerPoint (.pptx)`;
+      } else if (format === "html") {
         const html = renderSlideToHtml(ir);
         filename = `${safeName}.html`;
         downloadText(html, filename, "text/html;charset=utf-8");
@@ -5360,6 +5862,7 @@ hr.tde-sep {
       });
     }
     renderQuickButton() {
+      if (!this.quickBtn) return;
       const meta = DOC_TYPE_META[this.docType] || DOC_TYPE_META.unknown;
       const defaultFmt = getFormatOptions(this.docType)[0];
       const fmtUpper = (defaultFmt?.id || "MD").toUpperCase();
@@ -5373,6 +5876,7 @@ hr.tde-sep {
       this.quickBtn.innerHTML = `<span class="tde-accent-dot">${ICONS.download}</span><span>导出 ${fmtUpper}</span><span class="tde-badge">${meta.badge}</span>`;
     }
     renderPanel() {
+      if (!this.panelEl) return;
       const meta = DOC_TYPE_META[this.docType] || DOC_TYPE_META.unknown;
       const formats = getFormatOptions(this.docType);
       const cfg = getConfig();
@@ -5549,6 +6053,7 @@ hr.tde-sep {
       this.host.style.display = visible ? "" : "none";
     }
     showToast(message, level = "info", duration = 3500) {
+      if (!this.toastEl) return;
       if (this.toastTimer) {
         clearTimeout(this.toastTimer);
         this.toastTimer = null;

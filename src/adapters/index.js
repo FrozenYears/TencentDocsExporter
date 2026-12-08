@@ -43,7 +43,8 @@ export const FORMAT_OPTIONS_BY_TYPE = {
     { id: 'json', label: 'JSON 记录 (.json)', desc: '结构化字段名-值对象数组，便于程序处理' },
   ],
   [DOC_TYPES.SLIDE]: [
-    { id: 'md', label: 'Markdown 大纲 (.md)', desc: '按页整理每页标题、要点、表格与配图', badge: '推荐' },
+    { id: 'pptx', label: 'PowerPoint (.pptx)', desc: '原生 PPTX 演示文稿，按页还原标题与正文要点', badge: '原生' },
+    { id: 'md', label: 'Markdown 大纲 (.md)', desc: '按页整理每页标题、要点、表格与配图', badge: '常用' },
     { id: 'html', label: 'HTML 演示讲义 (.html)', desc: '分页卡片排版，支持浏览器打印 PDF' },
     { id: 'txt', label: '纯文本 (.txt)', desc: '逐页纯文字提纲' },
     { id: 'json', label: 'JSON 结构 (.json)', desc: '完整分页文本与图片清单' },

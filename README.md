@@ -31,7 +31,7 @@
 
 - **双平台全覆盖**：同时适配腾讯文档主站（`docs.qq.com`）与企业微信文档（`doc.weixin.qq.com`），不再强依赖链接里的 `scode` 分享码。
 - **全文档类型自动识别**：打开任意文档自动识别类型，并给出最顺手的默认导出格式（如表格默认 `.xlsx`，在线文档默认 `.docx`，智能文档默认 `.md`，PDF 默认原文件 `.pdf`）。
-- **零外部 CDN 依赖**：内置纯 JS 原生 **ZIP 打包器**、**全样式 OOXML `.xlsx` 生成器** 与 **原生 Word `.docx` 生成器**，不依赖任何外链脚本，加载快、永不挂 CDN。
+- **零外部 CDN 依赖**：内置纯 JS 原生 **ZIP 打包器**、**全样式 OOXML `.xlsx` 生成器**、**原生 Word `.docx` 生成器** 与 **原生 PowerPoint `.pptx` 生成器**，不依赖任何外链脚本，加载快、永不挂 CDN。
 - **高保真原生 Excel (`.xlsx`)**：完整还原字体字号字色、背景填充色、四边边框线型与颜色、对齐与自动换行、货币/百分比/日期数字格式、合并单元格、真实行高列宽、隐藏行列与冻结窗格，并支持自动加载多工作表。
 - **原生 Word (`.docx`) 与离线图文包**：在线文档、智能文档、收集表、简历均支持一键导出原生 Word `.docx`（自动内嵌图片与表格），也支持 Markdown 及本地化图片的 `.zip` 离线包。
 - **清爽可拖拽悬浮窗**：Shadow DOM 强隔离 + 纯矢量 SVG 图标，支持按住左侧圆点自由拖拽并记住位置、一键折叠为半透明极简圆标、自动避开顶部工具栏与底部状态栏，深浅色自适应。
@@ -46,7 +46,7 @@
 | **智能文档 (Smart Canvas)** | `/aio/*`, `/smartcanvas/*` | `Markdown (.md)` | `MD` / `DOCX` / `含图 ZIP` / `HTML` / `TXT` |
 | **在线表格 (Sheet)** | `/sheet/*`, `/txdoc/excel*` | `Excel (.xlsx)` | `全样式 XLSX` / `CSV (多表自动 ZIP)` / `MD` / `JSON` |
 | **智能表格 (Smart Sheet)** | `/smartsheet/*` | `Excel (.xlsx)` | `XLSX` / `CSV (多表自动 ZIP)` / `MD` / `JSON` |
-| **幻灯片 (Slide)** | `/slide/*`, `/txdoc/ppt*` | `Markdown (.md)` | `MD` / `HTML 讲义` / `TXT` / `JSON` |
+| **幻灯片 (Slide)** | `/slide/*`, `/txdoc/ppt*` | `PowerPoint (.pptx)` | `PPTX (可编辑文本页)` / `MD` / `HTML 讲义` / `TXT` / `JSON` |
 | **白板 (Board)** | `/board/*` | `Markdown (.md)` | `MD` / `OPML` / `SVG` / `JSON` |
 | **思维导图 (Mind)** | `/mind/*` | `Markdown (.md)` | `MD` / `OPML` / `SVG` / `JSON` |
 | **流程图 (Flowchart)** | `/flowchart/*` | `Markdown + Mermaid (.md)` | `MD (含 Mermaid)` / `SVG` / `JSON` |
@@ -114,7 +114,8 @@
 > [!WARNING]
 > **各格式边界说明**：
 > - **超大表格 / 复杂样式**：超大工作表（数万行以上）按需加载多 Tab 时可能需要数秒，请勿在提示“导出中”时刷新页面；`.xlsx` 导出支持绝大多数单元格样式（字体、背景色、边框、对齐、换行、数字格式、合并单元格、真实行列宽、冻结与隐藏），暂不还原复杂条件格式与嵌入式图表。
-> - **幻灯片 (Slide)**：受限于前端渲染结构，目前导出为结构化大纲 / 讲义（MD / HTML / TXT / JSON），暂不支持直接生成 `.pptx` 文件。
+> - **智能表格 (Smart Sheet)**：多子表导出会自动过滤掉仪表盘（Dashboard）、收集表单等非数据标签页；单选、多选、日期、进度、自动编号、超链接、关联、公式与查找引用字段均支持还原，暂无值的图片/附件/AI 列保留为空。
+> - **幻灯片 (Slide)**：原生 `.pptx` 导出按页还原标题、中英混排正文要点与表格内容（可直接在 PowerPoint / WPS 中打开二次编辑），暂不还原复杂母版背景、矢量图形排版与切换动画。
 > - **白板 / 思维导图 / 流程图**：腾讯文档新版白板使用 Canvas/WASM 渲染，若页面不存在原生 SVG 节点，将无法导出 `.svg` 矢量图，建议使用 Markdown / OPML / JSON 格式导出。
 > - **离线 ZIP 图片**：个别受特殊防盗链或过期签名限制的图片可能抓取失败，失败图片会自动回退保留原远程链接，不会中断整个打包流程。
 > - **合规提醒**：本工具仅限个人学习、资料备份与合理使用，请尊重文档作者版权与企业信息安全规范。
@@ -125,7 +126,7 @@
 
 - **修复 Bug `#345446`**：彻底解决在企业微信在线表格（`/sheet/*`、`/txdoc/excel*`）点击导出时报 `Cannot read properties of undefined (reading '0')` 的问题。
 - **双平台与全格式适配**：新增 `docs.qq.com` 主站与 `doc.weixin.qq.com` 企业微信全路径适配，覆盖 12 种文档类型。
-- **内置零依赖全样式 XLSX、DOCX 与 ZIP 引擎**：表格高保真还原字体/底色/四边边框/对齐/自动换行/货币与百分比数字格式/合并单元格/真实行列宽；文档新增原生 Word `.docx`（自动内嵌图片与表格）及含本地图片的 `.zip` 离线包。
+- **内置零依赖全样式 XLSX、DOCX、PPTX 与 ZIP 引擎**：表格高保真还原字体/底色/四边边框/对齐/自动换行/货币与百分比数字格式/合并单元格/真实行列宽；文档新增原生 Word `.docx`（自动内嵌图片与表格）及含本地图片的 `.zip` 离线包；幻灯片支持原生 `.pptx` 与结构化大纲。
 - **重写文档解析器（双内核支持）**：同时支持 OOXML `mutations`（修复含空单元格断表问题）与企业微信 Melo `AText` + `tableStream` 内嵌表格解析，且不再强依赖 URL 中的 `scode`。
 - **全新可拖拽可收起悬浮窗**：Shadow DOM 强隔离、纯矢量 SVG 图标、按住拖拽自由定位并记忆、一键收起为极简微圆标、自动避开顶部工具栏与底部状态栏。
 - **工程化重构**：拆分模块化 `src/` 源码，接入 `esbuild` 打包与 `node:test` 单元测试。
@@ -152,12 +153,12 @@ pnpm test
 ```text
 ├── src/
 │   ├── index.js            # 入口：SPA 路由监听（离页自动隐藏）、UI 挂载、控制台 API
-│   ├── core/               # 环境检测、持久化配置、原生 ZIP / XLSX / DOCX 生成器、下载工具
+│   ├── core/               # 环境检测、持久化配置、原生 ZIP / XLSX / DOCX / PPTX 生成器、下载工具
 │   ├── adapters/           # 12 种腾讯文档数据提取适配器
 │   ├── exporters/          # 多格式渲染与离线打包引擎（含 CSV/MD 纯样式空行列裁剪）
 │   └── ui/                 # Shadow DOM 可拖拽/可收起悬浮胶囊、弹出面板与设置抽屉
 ├── scripts/build.mjs       # esbuild 打包脚本（自动注入 UserScript 元数据头）
-├── tests/                  # 单元测试与边界回归测试（16 项用例，node:test）
+├── tests/                  # 单元测试与边界回归测试（19 项用例，node:test）
 ├── tencent-doc-exporter.user.js  # 构建产物（推荐安装/GreasyFork 发布）
 └── tencent-doc-exporter.js       # 兼容旧路径构建产物
 ```

@@ -5,13 +5,48 @@
 
 import { extractDocParams, getPageWindow, log, warn } from '../core/env.js';
 
+/** 从腾讯白板 editableDocs.docs 递归提取完整人类可读文本 */
+function extractEditableDocsText(editableDocs) {
+  if (!editableDocs || typeof editableDocs !== 'object') return '';
+  const docs = editableDocs.docs || editableDocs;
+  const lines = [];
+
+  const collectPara = (para) => {
+    if (!para || typeof para !== 'object') return;
+    if (Array.isArray(para)) {
+      for (const p of para) collectPara(p);
+      return;
+    }
+    if (Array.isArray(para.nodes)) {
+      const joined = para.nodes.map((n) => (typeof n?.text === 'string' ? n.text : '')).join('');
+      if (joined.trim()) lines.push(joined.trim());
+    } else if (typeof para.text === 'string' && para.text.trim()) {
+      lines.push(para.text.trim());
+    }
+  };
+
+  if (docs.paragraph) collectPara(docs.paragraph);
+  if (docs.paragraphs) collectPara(docs.paragraphs);
+  if (Array.isArray(docs.nodes)) collectPara(docs);
+  return lines.join('\n').trim();
+}
+
 /** 提取节点的可读文本 */
 function extractNodeText(node) {
   if (!node || typeof node !== 'object') return '';
+  if (node.editableDocs) {
+    const edText = extractEditableDocsText(node.editableDocs);
+    if (edText) return edText;
+  }
   if (typeof node.text === 'string') return node.text.trim();
   if (typeof node.label === 'string') return node.label.trim();
   if (typeof node.title === 'string') return node.title.trim();
-  if (typeof node.name === 'string' && !/^(node|shape|rect|group|container|frame|mind)_?\d*$/i.test(node.name)) {
+  if (
+    typeof node.name === 'string' &&
+    !/^(node|shape|rect|group|container|frame|mind|textgraphics|pathtext|sticknote|connectline|artboard|bitmap|pen|\*|图片|画板|页面)_?\d*$/i.test(
+      node.name.trim()
+    )
+  ) {
     return node.name.trim();
   }
   if (node.text && typeof node.text === 'object') {
@@ -26,7 +61,7 @@ function extractNodeText(node) {
   return '';
 }
 
-/** 将扁平节点数组组装为树结构（适用于思维导图/分组画布） */
+/** 将扁平节点数组组装为树结构（适用于腾讯白板/思维导图/流程图全类型节点） */
 export function buildBoardTrees(rawNodes) {
   const byId = new Map();
   const nodes = [];
@@ -38,11 +73,21 @@ export function buildBoardTrees(rawNodes) {
     const id = String(rn.id || rn.nodeId || rn.key || `n_${nodes.length}`);
     const type = String(rn.type || rn.nodeType || rn.shape || 'node').toLowerCase();
 
-    // 连线 / 边
-    if (type.includes('connector') || type.includes('edge') || type.includes('line') || (rn.source && rn.target)) {
-      const from = String(rn.source?.id || rn.source || rn.from || rn.startNodeId || '');
-      const to = String(rn.target?.id || rn.target || rn.to || rn.endNodeId || '');
-      if (from || to) {
+    // 跳过手绘涂鸦笔画节点
+    if (type === 'pen') continue;
+
+    // 连线 / 边（兼容腾讯白板 connectLine/line 的 start.tId -> end.tId 与通用 source/target）
+    if (
+      type.includes('connector') ||
+      type.includes('connectline') ||
+      type.includes('edge') ||
+      type === 'line' ||
+      (rn.source && rn.target) ||
+      (rn.start?.tId && rn.end?.tId)
+    ) {
+      const from = String(rn.start?.tId || rn.source?.id || rn.source || rn.from || rn.startNodeId || '');
+      const to = String(rn.end?.tId || rn.target?.id || rn.target || rn.to || rn.endNodeId || '');
+      if (from && to && from !== to) {
         edges.push({ from, to, label: extractNodeText(rn) });
       }
       continue;
@@ -53,26 +98,41 @@ export function buildBoardTrees(rawNodes) {
     if (typeof imgUrl === 'string' && imgUrl.startsWith('http')) {
       images.push({ url: imgUrl, alt: extractNodeText(rn) || 'board-image' });
     }
+    if (type === 'bitmap' && !imgUrl) continue;
 
     const text = extractNodeText(rn);
-    const parentId = rn.parentId || rn.parent || rn.pid || null;
+    // 思维导图优先采用 parentMindMapId，普通白板节点采用 parentId（忽略画板容器仅在无文字时）
+    const rawParent = rn.parentMindMapId || rn.parentId || rn.parent || rn.pid || null;
+    const childList = [];
+    if (Array.isArray(rn.children)) {
+      for (const c of rn.children) {
+        const cid = typeof c === 'string' ? c : c?.id;
+        if (cid) childList.push(String(cid));
+      }
+    }
+    for (const arrKey of ['frontNodes', 'endNodes']) {
+      if (Array.isArray(rn[arrKey])) {
+        for (const c of rn[arrKey]) {
+          const cid = typeof c === 'string' ? c : c?.id || c?.tId;
+          if (cid && !childList.includes(String(cid))) childList.push(String(cid));
+        }
+      }
+    }
+
     const item = {
       id,
       type,
       text,
-      parentId: parentId ? String(parentId) : null,
-      childrenIds: Array.isArray(rn.children)
-        ? rn.children.map((c) => (typeof c === 'string' ? c : c?.id)).filter(Boolean)
-        : [],
-      x: Number(rn.x ?? rn.position?.x ?? 0),
-      y: Number(rn.y ?? rn.position?.y ?? 0),
-      w: Number(rn.width ?? rn.w ?? 0),
-      h: Number(rn.height ?? rn.h ?? 0),
+      parentId: rawParent ? String(rawParent) : null,
+      childrenIds: childList,
+      x: Number(rn.frame?.x ?? rn.x ?? rn.position?.x ?? 0),
+      y: Number(rn.frame?.y ?? rn.y ?? rn.position?.y ?? 0),
+      w: Number(rn.frame?.width ?? rn.width ?? rn.w ?? 0),
+      h: Number(rn.frame?.height ?? rn.height ?? rn.h ?? 0),
     };
     byId.set(id, item);
     nodes.push(item);
 
-    // 如果节点内部嵌套了对象型 children（如标准思维导图 JSON 树），递归扁平化登记
     if (Array.isArray(rn.children)) {
       for (const ch of rn.children) {
         if (ch && typeof ch === 'object') {
@@ -82,11 +142,13 @@ export function buildBoardTrees(rawNodes) {
     }
   }
 
-  // 构建父子关系
+  // 构建父子关系：优先显式 mindMap/父子层级，再用连线补齐无父节点的有向边（如流程图/脑图连线）
   const childrenMap = new Map();
   const hasParent = new Set();
   for (const n of nodes) {
-    if (n.parentId && byId.has(n.parentId) && n.parentId !== n.id) {
+    const parentNode = n.parentId ? byId.get(n.parentId) : null;
+    // 仅当父节点本身有文本或为非空容器时建立树挂接
+    if (parentNode && n.parentId !== n.id && (parentNode.text || parentNode.type === 'artboard')) {
       if (!childrenMap.has(n.parentId)) childrenMap.set(n.parentId, []);
       childrenMap.get(n.parentId).push(n.id);
       hasParent.add(n.id);
@@ -100,14 +162,12 @@ export function buildBoardTrees(rawNodes) {
     }
   }
 
-  // 若无显式父子但有有向边，则用边补充树关系（常见于脑图/流程图）
-  if (hasParent.size === 0 && edges.length > 0) {
-    for (const e of edges) {
-      if (byId.has(e.from) && byId.has(e.to) && e.from !== e.to && !hasParent.has(e.to)) {
-        if (!childrenMap.has(e.from)) childrenMap.set(e.from, []);
-        childrenMap.get(e.from).push(e.to);
-        hasParent.add(e.to);
-      }
+  // 补充由 connectLine / line 建立的树挂接（对还没有树父节点的节点）
+  for (const e of edges) {
+    if (byId.has(e.from) && byId.has(e.to) && e.from !== e.to && !hasParent.has(e.to)) {
+      if (!childrenMap.has(e.from)) childrenMap.set(e.from, []);
+      if (!childrenMap.get(e.from).includes(e.to)) childrenMap.get(e.from).push(e.to);
+      hasParent.add(e.to);
     }
   }
 
@@ -117,15 +177,27 @@ export function buildBoardTrees(rawNodes) {
     visited.add(id);
     const n = byId.get(id);
     if (!n) return null;
-    const kids = (childrenMap.get(id) || []).map(toTree).filter(Boolean);
+    const kids = (childrenMap.get(id) || [])
+      .map((cid) => byId.get(cid))
+      .filter(Boolean)
+      .sort((a, b) => (a.y - b.y) || (a.x - b.x))
+      .map((child) => toTree(child.id))
+      .filter(Boolean);
     if (!n.text && kids.length === 0) return null;
-    return { id: n.id, text: n.text || `[${n.type}]`, children: kids };
+    if (!n.text && kids.length === 1) return kids[0];
+    return { id: n.id, text: n.text || (n.type === 'artboard' ? '画板分区' : `[${n.type}]`), children: kids };
   };
 
-  const roots = nodes.filter((n) => !hasParent.has(n.id));
+  // 按坐标 y -> x 排序根节点，保证导出阅读顺序贴合视觉从上到下、从左到右
+  const roots = nodes
+    .filter((n) => !hasParent.has(n.id))
+    .sort((a, b) => (a.y - b.y) || (a.x - b.x));
   const trees = roots.map((r) => toTree(r.id)).filter(Boolean);
 
-  return { trees, nodes, edges, images };
+  // 过滤出两端都存在可读文本节点的有效连线，避免 Mermaid 里出现空 ID 噪点
+  const validEdges = edges.filter((e) => byId.get(e.from)?.text && byId.get(e.to)?.text);
+
+  return { trees, nodes: nodes.filter((n) => n.text), edges: validEdges, images };
 }
 
 /** 尝试抓取页面中的主画布 SVG */
@@ -158,26 +230,46 @@ export async function extractBoard({ docType = 'board', onProgress } = {}) {
 
   onProgress?.('正在提取画布 / 导图节点...');
 
-  // 1. 优先使用 window.__board API
+  // 1. 优先使用 window.__board.getBehaviorAPI().exportModelAsObject() 获取全量多页结构化模型，降级 getNodes()
   if (win.__board) {
     try {
       const b = win.__board;
-      const rawPages = b.getPages?.() || {};
-      const pageList = Array.isArray(rawPages)
-        ? rawPages
-        : Object.entries(rawPages).map(([id, info]) => ({ id, name: info?.name || info?.title || id }));
-      const activeId = b.getActivePageId?.() || pageList[0]?.id || 'page1';
+      const model = b.getBehaviorAPI?.()?.exportModelAsObject?.();
+      if (model && Array.isArray(model.pages) && model.pages.length > 0) {
+        const allNodes = Array.isArray(model.nodes) ? model.nodes : Object.values(model.nodes || {});
+        for (const p of model.pages) {
+          const pid = p.id || p.pageId || 'page1';
+          const pageNodes =
+            model.pages.length === 1
+              ? allNodes
+              : allNodes.filter((n) => !n.pageId || n.pageId === pid || n.parentPageId === pid);
+          const built = buildBoardTrees(pageNodes);
+          pages.push({
+            id: pid,
+            name: p.name || p.title || pid,
+            ...built,
+            svg: pages.length === 0 ? capturePageSvg() : '',
+          });
+        }
+        log(`从 __board.exportModelAsObject 提取到 ${pages.length} 页, ${allNodes.length} 个节点`);
+      } else {
+        const rawPages = b.getPages?.() || {};
+        const pageList = Array.isArray(rawPages)
+          ? rawPages
+          : Object.entries(rawPages).map(([id, info]) => ({ id, name: info?.name || info?.title || id }));
+        const activeId = b.getActivePageId?.() || pageList[0]?.id || 'page1';
 
-      const rawNodes = b.getNodes?.() || [];
-      const built = buildBoardTrees(Array.isArray(rawNodes) ? rawNodes : Object.values(rawNodes || {}));
-      const activePageInfo = pageList.find((p) => p.id === activeId);
-      pages.push({
-        id: activeId,
-        name: activePageInfo?.name || params.title || '画布 1',
-        ...built,
-        svg: capturePageSvg(),
-      });
-      log(`从 __board 提取到 ${built.nodes.length} 个节点, ${built.edges.length} 条连线`);
+        const rawNodes = b.getNodes?.() || [];
+        const built = buildBoardTrees(Array.isArray(rawNodes) ? rawNodes : Object.values(rawNodes || {}));
+        const activePageInfo = pageList.find((p) => p.id === activeId);
+        pages.push({
+          id: activeId,
+          name: activePageInfo?.name || params.title || '画布 1',
+          ...built,
+          svg: capturePageSvg(),
+        });
+        log(`从 __board 提取到 ${built.nodes.length} 个节点, ${built.edges.length} 条连线`);
+      }
     } catch (e) {
       warn('__board 内存提取失败，尝试接口兜底', e);
     }

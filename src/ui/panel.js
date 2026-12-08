@@ -366,6 +366,7 @@ export class ExporterUI {
   }
 
   renderQuickButton() {
+    if (!this.quickBtn) return;
     const meta = DOC_TYPE_META[this.docType] || DOC_TYPE_META.unknown;
     const defaultFmt = getFormatOptions(this.docType)[0];
     const fmtUpper = (defaultFmt?.id || 'MD').toUpperCase();
@@ -382,6 +383,7 @@ export class ExporterUI {
   }
 
   renderPanel() {
+    if (!this.panelEl) return;
     const meta = DOC_TYPE_META[this.docType] || DOC_TYPE_META.unknown;
     const formats = getFormatOptions(this.docType);
     const cfg = getConfig();
@@ -578,6 +580,7 @@ export class ExporterUI {
   }
 
   showToast(message, level = 'info', duration = 3500) {
+    if (!this.toastEl) return;
     if (this.toastTimer) {
       clearTimeout(this.toastTimer);
       this.toastTimer = null;

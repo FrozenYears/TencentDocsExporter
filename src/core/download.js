@@ -26,14 +26,17 @@ export function downloadText(content, filename, mime = 'text/plain;charset=utf-8
   downloadBlob(blob, filename);
 }
 
-/** 复制文本到剪贴板（兼容无权限/非安全上下文降级） */
+/** 复制文本到剪贴板（内置 1.5s 超时防浏览器权限挂起 + execCommand 降级） */
 export async function copyToClipboard(text) {
   if (navigator.clipboard && window.isSecureContext) {
     try {
-      await navigator.clipboard.writeText(text);
+      await Promise.race([
+        navigator.clipboard.writeText(text),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('clipboard timeout')), 1500)),
+      ]);
       return true;
     } catch (_) {
-      // 降级到 execCommand
+      // 超时或无权限时降级到 execCommand
     }
   }
   const textarea = document.createElement('textarea');

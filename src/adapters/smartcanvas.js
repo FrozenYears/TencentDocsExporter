@@ -7,10 +7,12 @@
 import { extractDocParams, getPageWindow, log, warn } from '../core/env.js';
 import { extractDocumentFromDom } from './doc.js';
 
-/** 从智能文档 text/spans 字段提取标准化 spans */
+/** 从智能文档 text/spans/props.title 字段提取标准化 spans */
 function extractBlockSpans(block) {
   const spans = [];
   const textList =
+    block?.props?.title ||
+    block?.props?.text ||
     block?.text ||
     block?.content?.text ||
     block?.value?.text ||
@@ -59,15 +61,21 @@ function extractBlockSpans(block) {
   return spans;
 }
 
+/** 规范化 SmartCanvas record ID（去掉 "block:" / "record:" 等命名空间前缀） */
+function normalizeRecordId(key) {
+  return String(key || '').replace(/^(?:block|record|page):/i, '');
+}
+
 /** 解析 __coreEditor.dataCore.memoryCache 中的 block Map 为 Document IR */
-function parseSmartCanvasMemoryCache(memoryCache, params) {
+export function parseSmartCanvasMemoryCache(memoryCache, params) {
   const rawCache =
     (typeof memoryCache?.getCache === 'function' ? memoryCache.getCache() : null) ||
     memoryCache?.cache ||
+    memoryCache ||
     null;
   if (!rawCache) return null;
 
-  // 收集所有 record：支持 Map 或普通对象
+  // 收集所有 record：支持 Map 或普通对象，并统一剥离 block: 前缀以便与 children 纯 ID 精准匹配
   const recordMap = new Map();
   const collect = (source) => {
     if (!source) return;
@@ -76,14 +84,18 @@ function parseSmartCanvasMemoryCache(memoryCache, params) {
         if (v instanceof Map || (v && typeof v === 'object' && !v.type && !v.value && !v.id)) {
           collect(v);
         } else {
-          recordMap.set(k, v?.value || v);
+          const val = v?.value || v;
+          const cleanId = normalizeRecordId(val?.id || k);
+          if (cleanId && val && typeof val === 'object') recordMap.set(cleanId, val);
         }
       }
     } else if (typeof source === 'object') {
       for (const [k, v] of Object.entries(source)) {
         if (v && typeof v === 'object') {
           if (v.type || v.blockType || v.value?.type) {
-            recordMap.set(k, v.value || v);
+            const val = v.value || v;
+            const cleanId = normalizeRecordId(val?.id || k);
+            if (cleanId) recordMap.set(cleanId, val);
           } else if (k === 'block' || k === 'blocks' || k === 'page' || k === 'record') {
             collect(v);
           }
@@ -102,7 +114,7 @@ function parseSmartCanvasMemoryCache(memoryCache, params) {
     const kids = rec?.children || rec?.content || [];
     if (Array.isArray(kids)) {
       for (const cid of kids) {
-        if (typeof cid === 'string') childIds.add(cid);
+        if (typeof cid === 'string') childIds.add(normalizeRecordId(cid));
       }
     }
   }
@@ -120,7 +132,8 @@ function parseSmartCanvasMemoryCache(memoryCache, params) {
   const visited = new Set();
   let detectedTitle = params.title;
 
-  const visit = (id, depth = 0) => {
+  const visit = (rawId, depth = 0) => {
+    const id = normalizeRecordId(rawId);
     if (!id || visited.has(id)) return;
     visited.add(id);
     const rec = recordMap.get(id);
@@ -131,21 +144,26 @@ function parseSmartCanvasMemoryCache(memoryCache, params) {
     const plain = spans.map((s) => s.text).join('').trim();
 
     if (type === 'page' || type === 'doc') {
-      if (plain && (!detectedTitle || detectedTitle === '未命名文档')) {
-        detectedTitle = plain;
+      if (plain) {
+        if (!detectedTitle || detectedTitle === '未命名文档' || /^TDE_TEST/.test(detectedTitle)) {
+          detectedTitle = plain;
+        }
+        // 仅当 page 下没有子节点时才作为正文保留，避免与文首文档标题重复
+        const hasKids = Array.isArray(rec.children || rec.content) && (rec.children || rec.content).length > 0;
+        if (!hasKids) blocks.push({ type: 'paragraph', spans });
       }
     } else if (/^heading|header|h[1-6]$/.test(type)) {
       const m = type.match(/(\d)/);
-      const level = Number(rec.level || rec.headingLevel || (m ? m[1] : 2));
+      const level = Number(rec.level || rec.headingLevel || rec.props?.level || (m ? m[1] : 2));
       if (plain) blocks.push({ type: 'heading', level: Math.min(6, Math.max(1, level)), spans });
     } else if (type.includes('code')) {
-      const code = plain || String(rec.code || rec.content?.code || '');
-      const lang = rec.lang || rec.language || '';
+      const code = plain || String(rec.code || rec.props?.code || rec.content?.code || '');
+      const lang = rec.lang || rec.language || rec.props?.language || '';
       if (code) blocks.push({ type: 'code', lang, code });
     } else if (type.includes('image') || type === 'img') {
-      const url = rec.url || rec.src || rec.imageUrl || rec.data?.url || '';
+      const url = rec.url || rec.src || rec.props?.url || rec.props?.src || rec.imageUrl || rec.data?.url || '';
       if (url && String(url).startsWith('http')) {
-        const alt = rec.alt || rec.name || 'image';
+        const alt = rec.alt || rec.name || rec.props?.alt || 'image';
         blocks.push({ type: 'image', url, alt });
         images.push({ url, alt });
       }
@@ -160,7 +178,7 @@ function parseSmartCanvasMemoryCache(memoryCache, params) {
         blocks.push({
           type: 'list_item',
           ordered: false,
-          checked: Boolean(rec.checked || rec.done),
+          checked: Boolean(rec.checked || rec.done || rec.props?.checked),
           indent: Math.max(0, depth - 1),
           spans,
         });

@@ -5,8 +5,11 @@ import zlib from 'node:zlib';
 import { escapeHtml, escapeXml, inflateBase64Zlib, sanitizeFileName } from '../src/core/env.js';
 import { buildXlsx } from '../src/core/xlsx.js';
 import { buildDocx } from '../src/core/docx.js';
+import { buildPptx } from '../src/core/pptx.js';
 import { DOC_TYPES, detectDocTypeFromSignals, detectPlatform, isDocumentPage } from '../src/core/detector.js';
-import { parseSmartSheetPayload } from '../src/adapters/smartsheet.js';
+import { filterSmartSheetHeaders, parseSmartSheetPayload } from '../src/adapters/smartsheet.js';
+import { parseSmartCanvasMemoryCache } from '../src/adapters/smartcanvas.js';
+import { mergeRunsIntoLines, parseSlidePageData } from '../src/adapters/slide.js';
 import { buildBoardTrees } from '../src/adapters/board.js';
 import {
   exportSpreadsheetToCsv,
@@ -264,4 +267,216 @@ test('SmartSheet 全字段类型解析：日期时间戳、复选框、数字、
   assert.equal(sheet.rows[1][1].text, '是');
   assert.equal(sheet.rows[1][2].value, 12.5);
   assert.equal(sheet.rows[1][3].text, '补齐值');
+});
+
+test('SmartCanvas memoryCache 解析：剥离 block: 前缀并还原 props.title 与嵌套子节点', () => {
+  const fakeCache = new Map([
+    [
+      'block:page1',
+      {
+        value: {
+          id: 'page1',
+          type: 'page',
+          props: { title: [['产品设计文档']] },
+          children: ['blk_h2', 'blk_p1', 'blk_todo'],
+        },
+      },
+    ],
+    [
+      'block:blk_h2',
+      {
+        value: {
+          id: 'blk_h2',
+          type: 'heading2',
+          props: { title: [['一、背景']] },
+        },
+      },
+    ],
+    [
+      'block:blk_p1',
+      {
+        value: {
+          id: 'blk_p1',
+          type: 'text',
+          props: { title: [['支持 ', []], ['加粗', [['b']]], [' 样式']] },
+        },
+      },
+    ],
+    [
+      'block:blk_todo',
+      {
+        value: {
+          id: 'blk_todo',
+          type: 'todo',
+          props: { title: [['完成测试']], checked: true },
+        },
+      },
+    ],
+  ]);
+
+  const ir = parseSmartCanvasMemoryCache({ getCache: () => fakeCache }, { title: '未命名文档', creator: 'Tester' });
+  assert.ok(ir);
+  assert.equal(ir.title, '产品设计文档');
+  assert.equal(ir.blocks.length, 3);
+  assert.equal(ir.blocks[0].type, 'heading');
+  assert.equal(ir.blocks[1].spans[1].bold, true);
+  assert.equal(ir.blocks[2].checked, true);
+});
+
+test('Slide 渲染树同行拼接、折行标题合并与原生 PPTX Schema 校验', () => {
+  const pageData = {
+    width: 1920,
+    height: 1080,
+    items: {
+      children: [
+        { type: 'Text', content: '第一页：腾讯文档导出', font: 'normal 400 120px "Microsoft YaHei"', transform: { tx: 360, ty: 387 } },
+        { type: 'Text', content: 'v2.0 ', font: 'normal 400 120px "Calibri"', transform: { tx: 703, ty: 516 } },
+        { type: 'Text', content: '汇报', font: 'normal 400 120px "Microsoft YaHei"', transform: { tx: 977, ty: 516 } },
+        { type: 'Text', content: '核心亮点：高保真还原', font: 'normal 400 48px "Microsoft YaHei"', transform: { tx: 576, ty: 614 } },
+      ],
+    },
+  };
+
+  const merged = mergeRunsIntoLines([
+    { text: 'v2.0 ', fontSize: 120, tx: 703, ty: 516 },
+    { text: '汇报', fontSize: 120, tx: 977, ty: 516 },
+  ]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].text, 'v2.0 汇报');
+
+  const slide = parseSlidePageData(pageData, 1);
+  assert.equal(slide.title, '第一页：腾讯文档导出 v2.0 汇报');
+  assert.deepEqual(slide.texts, ['核心亮点：高保真还原']);
+
+  // 验证 buildPptx 满足 Office DrawingML fmtScheme 3-item 校验且无空 buChar
+  const pptxBytes = buildPptx({ title: '测试PPT', slides: [slide, { index: 2, title: '空要点页', texts: [] }] });
+  assert.equal(pptxBytes[0], 0x50);
+  assert.equal(pptxBytes[1], 0x4b);
+  const xml = Buffer.from(pptxBytes).toString('utf8');
+  assert.match(xml, /ppt\/slides\/slide1\.xml/);
+  assert.match(xml, /ppt\/slides\/slide2\.xml/);
+  assert.doesNotMatch(xml, /<a:buChar char=""\/>/);
+  assert.equal((xml.match(/<a:effectStyle>/g) || []).length, 3);
+});
+
+test('SmartSheet 真实单元格信封回归：过滤仪表盘标签、全字段解包且零 UID 泄漏', () => {
+  const filtered = filterSmartSheetHeaders([
+    { id: 't1', name: '需求表', type: 'smartsheet', hidden: false },
+    { id: 'db1', name: '数据总览', type: 'dashboard', hidden: false },
+    { id: 'fm1', name: '收集表', type: 'form', hidden: false },
+    { id: 't2', name: '隐藏表', type: 'smartsheet', hidden: true },
+  ]);
+  assert.deepEqual(
+    filtered.map((h) => h.id),
+    ['t1']
+  );
+
+  const payload = JSON.stringify([
+    [
+      {
+        t: 3005,
+        c: {
+          k1: 'tixEDK',
+          k3: {
+            k3: {
+              f_auto: { k30: '需求编号', k31: 25 },
+              f_text: { k30: '需求名称', k31: 1 },
+              f_date: { k30: '提交时间', k31: 4, k4: { k1: 'yyyy-mm-dd' } },
+              f_img: { k30: '参考图片', k31: 5 },
+              f_url: { k30: '参考案例', k31: 8 },
+              f_multi: { k30: '目标受众', k31: 9, k9: { k3: [{ k1: 'o1', k2: '新用户' }, { k1: 'o2', k2: '老用户' }] } },
+              f_prog: { k30: '实际进度', k31: 14, k14: { k1: 0 } },
+              f_phone: { k30: '联系电话', k31: 15 },
+              f_email: { k30: '邮箱', k31: 16 },
+              f_single: { k30: '所属部门', k31: 17, k17: { k3: [{ k1: 'd1', k2: '运营部' }] } },
+              f_rel: { k30: '关联需求', k31: 18 },
+              f_formula: { k30: '是否延期', k31: 19 },
+              f_lookup: { k30: '需求查找', k31: 20 },
+            },
+            k4: [
+              {
+                k1: {
+                  k1: ['r1'],
+                  k2: [
+                    'f_auto', 'f_text', 'f_date', 'f_img', 'f_url', 'f_multi',
+                    'f_prog', 'f_phone', 'f_email', 'f_single', 'f_rel', 'f_formula', 'f_lookup',
+                  ],
+                },
+              },
+            ],
+            k5: {},
+          },
+        },
+      },
+      {
+        t: 3028,
+        c: {
+          k1: 'tixEDK',
+          k2: {
+            k1: {
+              r1: {
+                k1: {
+                  f_auto: { k25: { k1: '1', k2: 'REQ-20260410-0001', k3: 'DA01' }, k30: 25, k31: '144115355578352218', k32: '1796727939643' },
+                  f_text: { k1: [{ k1: 'text', k2: 'APP' }, { k1: 'text', k2: '改版' }], k30: 1, k31: '144115355578352218', k32: '1796727939643' },
+                  f_date: { k4: '1767225600000', k30: 4, k31: '144115355578352218', k32: '1796727939643' },
+                  f_img: { k30: 5, k31: '144115355578352218', k32: '1796727939643' },
+                  f_url: { k8: [{ k1: 'url', k2: '参考海报', k3: 'https://behance.net/1' }], k30: 8, k31: '144115355578352218', k32: '1796727939643' },
+                  f_multi: { k9: ['o1', 'o2'], k30: 9, k31: '144115355578352218', k32: '1796727939643' },
+                  f_prog: { k14: 45, k30: 14, k31: '144115355578352218', k32: '1796727939643' },
+                  f_phone: { k15: '13911223344', k30: 15, k31: '144115355578352218', k32: '1796727939643' },
+                  f_email: { k16: 'a@b.com', k30: 16, k31: '144115355578352218', k32: '1796727939643' },
+                  f_single: { k17: ['d1'], k30: 17, k31: '144115355578352218', k32: '1796727939643' },
+                  f_rel: {
+                    k18: ['r0'],
+                    k30: 18,
+                    k31: '144115355578352218',
+                    k32: '1796727939643',
+                    k36: { k1: JSON.stringify({ sourceType: 18, data: [{ text: 'REQ-0001' }] }), k2: false },
+                  },
+                  f_formula: {
+                    k19: '',
+                    k30: 19,
+                    k31: '144115355578352218',
+                    k32: '1796727939643',
+                    k36: { k1: JSON.stringify({ sourceType: 19, data: [{ text: '正常' }] }), k2: false },
+                  },
+                  f_lookup: {
+                    k20: null,
+                    k30: 20,
+                    k31: '144115355578352218',
+                    k32: '1796727939643',
+                    k36: { k1: JSON.stringify({ sourceType: 20, data: [{ text: '618海报' }] }), k2: false },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    ],
+  ]);
+
+  const sheet = parseSmartSheetPayload(payload, '设计需求');
+  const row = sheet.rows[1];
+  assert.equal(row[0].text, 'REQ-20260410-0001');
+  assert.equal(row[1].text, 'APP改版');
+  assert.equal(row[2].text, '2026-01-01');
+  assert.equal(row[3], null); // 空图片单元格绝不泄漏 UID/时间戳
+  assert.equal(row[4].text, '参考海报');
+  assert.equal(row[4].hyperlink, 'https://behance.net/1');
+  assert.equal(row[5].text, '新用户, 老用户');
+  assert.equal(row[6].text, '45%');
+  assert.equal(row[6].value, 0.45);
+  assert.equal(row[6].style.numFmt, '0%');
+  assert.equal(row[7].text, '13911223344');
+  assert.equal(row[8].text, 'a@b.com');
+  assert.equal(row[9].text, '运营部');
+  assert.equal(row[10].text, 'REQ-0001');
+  assert.equal(row[11].text, '正常');
+  assert.equal(row[12].text, '618海报');
+
+  const md = renderSpreadsheetToMarkdown({ title: '测试', creator: 'T', sourceType: 'smartsheet', sheets: [sheet] }, { includeFrontMeta: false });
+  assert.doesNotMatch(md, /144115355578352218/);
+  assert.doesNotMatch(md, /1796727939643/);
+  assert.match(md, /\[参考海报\]\(https:\/\/behance\.net\/1\)/);
 });

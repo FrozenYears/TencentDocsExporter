@@ -24,6 +24,7 @@ import {
   renderSlideToMarkdown,
   renderSlideToText,
 } from './slide.js';
+import { buildPptx } from '../core/pptx.js';
 import {
   renderMindBoardToMarkdown,
   renderMindBoardToOpml,
@@ -96,7 +97,17 @@ export async function runExport({ docType, format, config, onProgress }) {
       throw new Error(`PDF 不支持导出为 "${format}"，可选格式：pdf / md / txt`);
     }
   } else if (ir.kind === 'slide') {
-    if (format === 'html') {
+    if (format === 'pptx') {
+      const bytes = buildPptx(ir);
+      filename = `${safeName}.pptx`;
+      downloadBlob(
+        new Blob([bytes], {
+          type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        }),
+        filename
+      );
+      summary = `已导出 ${ir.slides.length} 页 PowerPoint (.pptx)`;
+    } else if (format === 'html') {
       const html = renderSlideToHtml(ir);
       filename = `${safeName}.html`;
       downloadText(html, filename, 'text/html;charset=utf-8');

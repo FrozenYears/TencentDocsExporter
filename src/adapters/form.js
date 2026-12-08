@@ -6,12 +6,15 @@
 import { extractDocParams, getPageWindow, log } from '../core/env.js';
 
 const QUESTION_TYPE_MAP = {
+  simple: '单行文本',
   text: '单行文本',
   textarea: '多行文本',
   radio: '单选题',
   checkbox: '多选题',
   select: '下拉选择',
+  dropdown: '下拉选择',
   date: '日期',
+  datetime: '日期时间',
   time: '时间',
   number: '数字',
   phone: '手机号',
@@ -21,12 +24,32 @@ const QUESTION_TYPE_MAP = {
   location: '地理位置',
   matrix: '矩阵题',
   score: '评分',
+  rating: '评分',
+  scale: '量表',
 };
+
+/** 解析 docs.qq.com 收集表内嵌的 JSON 字符串（位于 initialAttributedText.text） */
+export function parseQQFormPayload(formInfo) {
+  const textCandidates = [
+    formInfo?.data?.initialAttributedText?.text,
+    formInfo?.initialAttributedText?.text,
+    formInfo?.data?.formData,
+  ];
+  for (const raw of textCandidates) {
+    if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.questions)) return parsed;
+      } catch (_) {}
+    }
+  }
+  return null;
+}
 
 function findQuestionsArray(obj, depth = 0) {
   if (!obj || typeof obj !== 'object' || depth > 5) return null;
   if (Array.isArray(obj)) {
-    if (obj.length > 0 && obj.some((x) => x && typeof x === 'object' && (x.title || x.questionTitle || x.label || x.question_title))) {
+    if (obj.length > 0 && obj.some((x) => x && typeof x === 'object' && (x.title !== undefined || x.questionTitle || x.label || x.question_title))) {
       return obj;
     }
     return null;
@@ -35,7 +58,12 @@ function findQuestionsArray(obj, depth = 0) {
     if (Array.isArray(obj[key]) && obj[key].length > 0) return obj[key];
   }
   for (const val of Object.values(obj)) {
-    if (val && typeof val === 'object') {
+    if (typeof val === 'string' && val.includes('"questions"') && val.trim().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(val);
+        if (Array.isArray(parsed?.questions) && parsed.questions.length > 0) return parsed.questions;
+      } catch (_) {}
+    } else if (val && typeof val === 'object') {
       const found = findQuestionsArray(val, depth + 1);
       if (found) return found;
     }
@@ -118,18 +146,22 @@ export async function extractForm({ onProgress } = {}) {
     };
   }
 
-  // 2. 腾讯文档主站 preData / tempData
-  const formInfo = win.preData?.formInfo || win.tempData?.formInfo || win.preData?.editFormInfo || null;
+  // 2. 腾讯文档主站 preData / tempData（兼容 initialAttributedText.text JSON 字符串）
+  const formInfo = win.preData?.formInfo || win.preData?.editFormInfo || win.tempData?.formInfo || null;
+  const parsedQQForm = parseQQFormPayload(formInfo);
   const blocks = [];
-  const rawQuestions = findQuestionsArray(formInfo) || [];
+  const rawQuestions = parsedQQForm?.questions || findQuestionsArray(formInfo) || [];
 
   const formTitle =
+    parsedQQForm?.title ||
+    parsedQQForm?.formName ||
     formInfo?.data?.title ||
     formInfo?.title ||
     document.querySelector('[class*="form-title"], h1, input[placeholder*="标题"]')?.textContent?.trim() ||
     params.title;
 
   const formDesc =
+    parsedQQForm?.subtitle ||
     formInfo?.data?.description ||
     formInfo?.description ||
     document.querySelector('[class*="form-desc"], [class*="form-subtitle"]')?.textContent?.trim() ||
@@ -142,26 +174,30 @@ export async function extractForm({ onProgress } = {}) {
   if (rawQuestions.length > 0) {
     log(`从 formInfo 提取到 ${rawQuestions.length} 道收集表题目`);
     rawQuestions.forEach((q, idx) => {
-      const qTitle = q.title || q.questionTitle || q.question_title || q.label || `题目 ${idx + 1}`;
+      const qTitle = (q.title || q.questionTitle || q.question_title || q.label || '').trim() || `未命名题目 ${idx + 1}`;
       const qTypeRaw = String(q.type || q.questionType || '').toLowerCase();
       const qType = QUESTION_TYPE_MAP[qTypeRaw] || qTypeRaw || '题目';
-      const required = q.required || q.isRequired ? '（必填）' : '';
+      const required = Boolean(q.required || q.isRequired || q.toggle?.required) ? '（必填）' : '';
       blocks.push({
         type: 'heading',
         level: 3,
         spans: [{ text: `${idx + 1}. ${qTitle} [${qType}]${required}` }],
       });
-      if (q.description || q.remark || q.tip) {
-        blocks.push({ type: 'paragraph', spans: [{ text: String(q.description || q.remark || q.tip) }] });
+      const sub = q.subtitle || q.description || q.remark || q.tip || '';
+      if (sub) {
+        blocks.push({ type: 'paragraph', spans: [{ text: String(sub) }] });
       }
-      const opts = q.options || q.choices || q.optionList || [];
+      const opts = q.qdata?.options || q.options || q.choices || q.optionList || [];
       if (Array.isArray(opts)) {
-        for (const opt of opts) {
-          const text = typeof opt === 'string' ? opt : (opt?.label || opt?.text || opt?.title || opt?.value || '');
+        opts.forEach((opt, optIdx) => {
+          const text =
+            typeof opt === 'string'
+              ? opt
+              : (opt?.label || opt?.text || opt?.title || opt?.value || '').trim() || `选项 ${optIdx + 1}`;
           if (text) {
             blocks.push({ type: 'list_item', ordered: false, indent: 0, spans: [{ text: String(text) }] });
           }
-        }
+        });
       }
     });
   } else {
